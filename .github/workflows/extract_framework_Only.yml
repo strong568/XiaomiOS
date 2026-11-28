@@ -1,4 +1,4 @@
-name: Extract Framework Only
+name: Extract Framework AnyRom
 
 on:
   workflow_dispatch:
