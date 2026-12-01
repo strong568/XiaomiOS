@@ -1,4 +1,4 @@
-name: mirror-cloud Choice (Gdrive, Pixeldrain, HuggingFace & archive.org)
+name: mirror-cloud Choice (Multi-Host Gdrive to Gdrive, Pixeldrain, HuggingFace & archive.org)
 
 on:
   workflow_dispatch:
@@ -63,7 +63,10 @@ jobs:
           INPUT_IA_ID: ${{ github.event.inputs.ia_item_id }}
         run: |
           mkdir -p work_dir
+          > gdrive_links.txt
           > pd_links.txt
+          > hf_links.txt
+          > ia_links.txt
           > upload_errors.txt
 
           if [ -n "${RCLONE_CONFIG_DATA:-}" ]; then
@@ -168,7 +171,6 @@ jobs:
             cd ..
           fi
 
-          # Kiểm tra kết quả tải
           FILE_COUNT=$(find work_dir -type f | wc -l)
           if [ "$FILE_COUNT" -eq 0 ]; then
             echo "❌ Không tải được bất kỳ file nào!"
@@ -192,8 +194,18 @@ jobs:
           echo "🚀 Đang tải toàn bộ work_dir lên gdrive:Mirror-Cloud..."
           if rclone copy "work_dir/" "gdrive:Mirror-Cloud" --drive-chunk-size 64M --progress; then
             echo "✅ Upload Google Drive hoàn tất!"
-            GDRIVE_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "Đã tải lên thư mục Mirror-Cloud")
-            echo "GDRIVE_LINK=${GDRIVE_LINK}" >> $GITHUB_ENV
+            GDRIVE_FOLDER_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "")
+            [ -n "$GDRIVE_FOLDER_LINK" ] && echo "🔗 Thư mục Google Drive: $GDRIVE_FOLDER_LINK"
+            echo "GDRIVE_LINK=${GDRIVE_FOLDER_LINK:-Đã tải lên thư mục Mirror-Cloud}" >> $GITHUB_ENV
+
+            while IFS= read -r -d '' file_path; do
+              relative_name="${file_path#work_dir/}"
+              FILE_LINK=$(rclone link "gdrive:Mirror-Cloud/${relative_name}" 2>/dev/null || echo "")
+              if [ -n "$FILE_LINK" ]; then
+                echo "🔗 Link Google Drive (${relative_name}): ${FILE_LINK}"
+                echo "- **${relative_name}**: [${FILE_LINK}](${FILE_LINK})" >> gdrive_links.txt
+              fi
+            done < <(find work_dir -type f -print0)
           else
             echo "⚠️ Lỗi tải lên Google Drive (token Rclone có thể đã hết hạn)"
             echo "- **Google Drive:** Lỗi Rclone (kiểm tra lại token)" >> upload_errors.txt
@@ -224,10 +236,11 @@ jobs:
             PD_ID=$(echo "$RESPONSE" | jq -r '.id // empty' 2>/dev/null || echo "")
 
             if [ "$SUCCESS" = "true" ] && [ -n "$PD_ID" ]; then
-              echo "  ✅ Thành công: https://pixeldrain.com/u/${PD_ID}"
-              echo "- **${relative_name}**: [https://pixeldrain.com/u/${PD_ID}](https://pixeldrain.com/u/${PD_ID})" >> pd_links.txt
+              PD_URL="https://pixeldrain.com/u/${PD_ID}"
+              echo "✅ Pixeldrain hoàn tất! 🔗 Link: ${PD_URL}"
+              echo "- **${relative_name}**: [${PD_URL}](${PD_URL})" >> pd_links.txt
             else
-              echo "  ⚠️ Lỗi upload Pixeldrain ($relative_name): $RESPONSE"
+              echo "⚠️ Lỗi upload Pixeldrain ($relative_name): $RESPONSE"
               echo "- **Pixeldrain ($relative_name):** Upload thất bại" >> upload_errors.txt
               HAS_ERROR=1
             fi
@@ -259,8 +272,16 @@ jobs:
               repo_type="model",
           )
           '; then
-            echo "✅ Upload Hugging Face hoàn tất!"
+            echo "✅ Hugging Face hoàn tất!"
             echo "HF_REPO=https://huggingface.co/${HF_REPO_NAME}/tree/main" >> $GITHUB_ENV
+
+            while IFS= read -r -d '' file_path; do
+              relative_name="${file_path#work_dir/}"
+              ENCODED_REL=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$relative_name")
+              HF_FILE_URL="https://huggingface.co/${HF_REPO_NAME}/resolve/main/${ENCODED_REL}"
+              echo "🔗 Link Hugging Face (${relative_name}): ${HF_FILE_URL}"
+              echo "- **${relative_name}**: [${HF_FILE_URL}](${HF_FILE_URL})" >> hf_links.txt
+            done < <(find work_dir -type f -print0)
           else
             echo "⚠️ Lỗi upload Hugging Face!"
             echo "- **Hugging Face:** Upload thất bại" >> upload_errors.txt
@@ -288,9 +309,12 @@ jobs:
               --metadata="collection:opensource_software" \
               --header="x-archive-queue-derive:0" \
               --retries=3; then
-              echo "  ✅ Thành công: $relative_name"
+              ENCODED_REL=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$relative_name")
+              IA_FILE_URL="https://archive.org/download/${ITEM_ID}/${ENCODED_REL}"
+              echo "✅ Archive.org hoàn tất! 🔗 Link: ${IA_FILE_URL}"
+              echo "- **${relative_name}**: [${IA_FILE_URL}](${IA_FILE_URL})" >> ia_links.txt
             else
-              echo "  ⚠️ Lỗi upload Archive.org: $relative_name"
+              echo "⚠️ Lỗi upload Archive.org: $relative_name"
               echo "- **Archive.org ($relative_name):** Upload thất bại" >> upload_errors.txt
               HAS_ERROR=1
             fi
@@ -323,16 +347,19 @@ jobs:
               echo "- **Link gốc:** [${{ github.event.inputs.file_url }}](${{ github.event.inputs.file_url }})"
               if [ -n "${GDRIVE_LINK:-}" ]; then
                 echo "- **Google Drive:** [Truy cập thư mục](${GDRIVE_LINK})"
+                [ -s gdrive_links.txt ] && sed 's/^/  /' gdrive_links.txt
               fi
               if [ -s pd_links.txt ]; then
                 echo "- **Pixeldrain Links:**"
                 sed 's/^/  /' pd_links.txt
               fi
               if [ -n "${HF_REPO:-}" ]; then
-                echo "- **Hugging Face Files:** [Duyệt file trên Repo](${HF_REPO})"
+                echo "- **Hugging Face:** [Duyệt Repo](${HF_REPO})"
+                [ -s hf_links.txt ] && sed 's/^/  /' hf_links.txt
               fi
               if [ -n "${IA_LINK:-}" ]; then
-                echo "- **Archive.org Details:** [Xem trên Archive](${IA_LINK})"
+                echo "- **Archive.org:** [Trang chi tiết](${IA_LINK})"
+                [ -s ia_links.txt ] && sed 's/^/  /' ia_links.txt
               fi
               if [ -s upload_errors.txt ]; then
                 echo ""
