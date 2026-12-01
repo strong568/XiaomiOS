@@ -70,11 +70,15 @@ jobs:
           INPUT_IA_ID: ${{ github.event.inputs.ia_item_id }}
           HF_REPO_NAME: "Strong568/Mirror-Cloud"
         run: |
-          set -e
           RAW_URL="${{ github.event.inputs.file_url }}"
           USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
           mkdir -p work_dir
           > pd_links.txt
+          > upload_errors.txt
+
+          GDRIVE_SUCCESS=0
+          HF_SUCCESS=0
+          IA_SUCCESS=0
 
           # 1. Setup Rclone config nếu có
           HAS_RCLONE=0
@@ -97,7 +101,7 @@ jobs:
             ITEM_ID="$INPUT_IA_ID"
           fi
 
-          # Hàm upload 1 file đơn lẻ lên các host được chọn và xóa ngay sau đó
+          # Hàm upload 1 file đơn lẻ lên các host được chọn và xóa ngay sau đó (Không dừng khi 1 host lỗi)
           upload_and_cleanup_file() {
             local file_path="$1"
             local relative_name="$2"
@@ -110,36 +114,52 @@ jobs:
             echo "--------------------------------------------------"
             echo "🚀 Đang xử lý đẩy: $relative_name ($(du -sh "$file_path" | cut -f1))"
 
-            # Upload Google Drive
-            if [ "$UPLOAD_GDRIVE" = "true" ] && [ "$HAS_RCLONE" -eq 1 ]; then
-              echo "  ↳ Tải lên Google Drive..."
-              SUBDIR=$(dirname "$relative_name")
-              if [ "$SUBDIR" = "." ]; then
-                rclone copy "$file_path" "gdrive:Mirror-Cloud" --drive-chunk-size 64M --progress
+            # 1. Upload Google Drive
+            if [ "$UPLOAD_GDRIVE" = "true" ]; then
+              if [ "$HAS_RCLONE" -eq 1 ]; then
+                echo "  ↳ Tải lên Google Drive..."
+                SUBDIR=$(dirname "$relative_name")
+                DEST_PATH="gdrive:Mirror-Cloud"
+                [ "$SUBDIR" != "." ] && DEST_PATH="gdrive:Mirror-Cloud/$SUBDIR"
+
+                if rclone copy "$file_path" "$DEST_PATH" --drive-chunk-size 64M --progress; then
+                  echo "    ✅ Google Drive hoàn tất!"
+                  GDRIVE_SUCCESS=1
+                else
+                  echo "    ⚠️ Lỗi tải lên Google Drive (có thể token Rclone hết hạn), tiếp tục host tiếp theo..."
+                  echo "- **Google Drive ($relative_name):** Lỗi Rclone (kiểm tra lại token)" >> upload_errors.txt
+                fi
               else
-                rclone copy "$file_path" "gdrive:Mirror-Cloud/$SUBDIR" --drive-chunk-size 64M --progress
+                echo "  ⚠️ Bỏ qua Google Drive: Chưa cấu hình RCLONE_CONFIG"
               fi
             fi
 
-            # Upload Pixeldrain
-            if [ "$UPLOAD_PD" = "true" ] && [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
-              echo "  ↳ Tải lên Pixeldrain..."
-              FILE_BASENAME=$(basename "$relative_name")
-              RESPONSE=$(curl -s -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$file_path" "https://pixeldrain.com/api/file/$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$FILE_BASENAME")")
-              SUCCESS=$(echo "$RESPONSE" | jq -r '.success // false')
-              PD_ID=$(echo "$RESPONSE" | jq -r '.id // empty')
-              if [ "$SUCCESS" = "true" ] && [ -n "$PD_ID" ]; then
-                echo "    ✅ Pixeldrain: https://pixeldrain.com/u/${PD_ID}"
-                echo "- **${relative_name}**: [https://pixeldrain.com/u/${PD_ID}](https://pixeldrain.com/u/${PD_ID})" >> pd_links.txt
+            # 2. Upload Pixeldrain
+            if [ "$UPLOAD_PD" = "true" ]; then
+              if [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
+                echo "  ↳ Tải lên Pixeldrain..."
+                FILE_BASENAME=$(basename "$relative_name")
+                ENCODED_NAME=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$FILE_BASENAME")
+                RESPONSE=$(curl -s -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$file_path" "https://pixeldrain.com/api/file/${ENCODED_NAME}" || echo "{}")
+                SUCCESS=$(echo "$RESPONSE" | jq -r '.success // false' 2>/dev/null || echo "false")
+                PD_ID=$(echo "$RESPONSE" | jq -r '.id // empty' 2>/dev/null || echo "")
+                if [ "$SUCCESS" = "true" ] && [ -n "$PD_ID" ]; then
+                  echo "    ✅ Pixeldrain: https://pixeldrain.com/u/${PD_ID}"
+                  echo "- **${relative_name}**: [https://pixeldrain.com/u/${PD_ID}](https://pixeldrain.com/u/${PD_ID})" >> pd_links.txt
+                else
+                  echo "    ⚠️ Lỗi upload Pixeldrain: $RESPONSE"
+                  echo "- **Pixeldrain ($relative_name):** Upload thất bại" >> upload_errors.txt
+                fi
               else
-                echo "    ❌ Lỗi upload Pixeldrain: $RESPONSE"
+                echo "  ⚠️ Bỏ qua Pixeldrain: Chưa cấu hình PIXELDRAIN_API_KEY"
               fi
             fi
 
-            # Upload Hugging Face (Gọi trực tiếp HfApi để tránh lỗi CLI)
-            if [ "$UPLOAD_HF" = "true" ] && [ -n "${HF_TOKEN:-}" ]; then
-              echo "  ↳ Tải lên Hugging Face..."
-              python3 -c '
+            # 3. Upload Hugging Face
+            if [ "$UPLOAD_HF" = "true" ]; then
+              if [ -n "${HF_TOKEN:-}" ]; then
+                echo "  ↳ Tải lên Hugging Face..."
+                if python3 -c '
           import sys
           from huggingface_hub import HfApi
 
@@ -150,18 +170,37 @@ jobs:
               repo_id=sys.argv[4],
               repo_type="model",
           )
-          ' "$HF_TOKEN" "$file_path" "$relative_name" "$HF_REPO_NAME"
+          ' "$HF_TOKEN" "$file_path" "$relative_name" "$HF_REPO_NAME"; then
+                  echo "    ✅ Hugging Face hoàn tất!"
+                  HF_SUCCESS=1
+                else
+                  echo "    ⚠️ Lỗi upload Hugging Face, tiếp tục host tiếp theo..."
+                  echo "- **Hugging Face ($relative_name):** Upload thất bại" >> upload_errors.txt
+                fi
+              else
+                echo "  ⚠️ Bỏ qua Hugging Face: Chưa cấu hình HF_TOKEN"
+              fi
             fi
 
-            # Upload Archive.org
-            if [ "$UPLOAD_IA" = "true" ] && [ -f ~/.config/ia.ini ]; then
-              echo "  ↳ Tải lên Archive.org..."
-              ia upload "$ITEM_ID" "$file_path" \
-                --remote-name="$relative_name" \
-                --metadata="mediatype:software" \
-                --metadata="collection:opensource_software" \
-                --header="x-archive-queue-derive:0" \
-                --retries=3
+            # 4. Upload Archive.org
+            if [ "$UPLOAD_IA" = "true" ]; then
+              if [ -f ~/.config/ia.ini ]; then
+                echo "  ↳ Tải lên Archive.org..."
+                if ia upload "$ITEM_ID" "$file_path" \
+                  --remote-name="$relative_name" \
+                  --metadata="mediatype:software" \
+                  --metadata="collection:opensource_software" \
+                  --header="x-archive-queue-derive:0" \
+                  --retries=3; then
+                  echo "    ✅ Archive.org hoàn tất!"
+                  IA_SUCCESS=1
+                else
+                  echo "    ⚠️ Lỗi upload Archive.org!"
+                  echo "- **Archive.org ($relative_name):** Upload thất bại" >> upload_errors.txt
+                fi
+              else
+                echo "  ⚠️ Bỏ qua Archive.org: Chưa cấu hình IA_ACCESS_KEY / IA_SECRET_KEY"
+              fi
             fi
 
             echo "🧹 Xóa file cục bộ để hồi phục dung lượng ổ đĩa..."
@@ -184,7 +223,10 @@ jobs:
               fi
 
               echo "📋 Đang lấy danh sách các file trong folder..."
-              rclone lsf "gdrive:" --drive-root-folder-id="$TARGET_ID" --recursive --files-only > file_list.txt
+              if ! rclone lsf "gdrive:" --drive-root-folder-id="$TARGET_ID" --recursive --files-only > file_list.txt; then
+                echo "❌ Không thể truy cập Folder Google Drive (token Rclone đã hết hạn hoặc không có quyền)."
+                exit 1
+              fi
 
               echo "Tìm thấy $(wc -l < file_list.txt) file cần chuyển giao:"
               cat file_list.txt
@@ -196,12 +238,15 @@ jobs:
                 
                 mkdir -p "work_dir/$(dirname "$rel_file")"
                 
-                rclone copyto "gdrive:$rel_file" "work_dir/$rel_file" \
+                if rclone copyto "gdrive:$rel_file" "work_dir/$rel_file" \
                   --drive-root-folder-id="$TARGET_ID" \
                   --progress \
-                  --drive-acknowledge-abuse
-
-                upload_and_cleanup_file "work_dir/$rel_file" "$rel_file"
+                  --drive-acknowledge-abuse; then
+                  upload_and_cleanup_file "work_dir/$rel_file" "$rel_file"
+                else
+                  echo "⚠️ Lỗi tải file $rel_file, bỏ qua chuyển sang file tiếp theo..."
+                  echo "- **Download ($rel_file):** Tải từ Drive thất bại" >> upload_errors.txt
+                fi
 
               done < file_list.txt
 
@@ -219,7 +264,7 @@ jobs:
 
               if [ "$HAS_RCLONE" -eq 1 ]; then
                 echo "🚀 Thử clone qua Rclone copyid (bypass quota)..."
-                rclone backend copyid gdrive: "$TARGET_ID" "./" || true
+                rclone backend copyid gdrive: "$TARGET_ID" "./" || echo "⚠️ Rclone lỗi hoặc hết hạn token, chuyển sang gdown..."
               fi
 
               if [ -z "$(find . -maxdepth 1 -type f ! -name 'cookies.txt')" ]; then
@@ -230,7 +275,7 @@ jobs:
                        --allow-overwrite=true \
                        --content-disposition \
                        -s16 -x16 -j16 \
-                       "https://drive.google.com/uc?export=download&id=${TARGET_ID}"
+                       "https://drive.google.com/uc?export=download&id=${TARGET_ID}" || true
               fi
               cd ..
 
@@ -253,7 +298,7 @@ jobs:
                    --check-certificate=false \
                    --content-disposition \
                    -s16 -x16 -j16 \
-                   "$DIRECT_PIXEL"
+                   "$DIRECT_PIXEL" || true
             cd ..
             SINGLE_FILE=$(find work_dir -type f | head -n 1)
             if [ -z "$SINGLE_FILE" ]; then
@@ -267,7 +312,7 @@ jobs:
           else
             echo "🌐 Nguồn: Direct Link"
             cd work_dir
-            wget -c --progress=bar:force:noscroll --content-disposition "$RAW_URL"
+            wget -c --progress=bar:force:noscroll --content-disposition "$RAW_URL" || true
             cd ..
             SINGLE_FILE=$(find work_dir -type f | head -n 1)
             if [ -z "$SINGLE_FILE" ]; then
@@ -279,14 +324,14 @@ jobs:
           fi
 
           # Ghi nhận kết quả
-          if [ "$UPLOAD_GDRIVE" = "true" ] && [ "$HAS_RCLONE" -eq 1 ]; then
-            GDRIVE_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "")
+          if [ "$GDRIVE_SUCCESS" -eq 1 ]; then
+            GDRIVE_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "Đã tải lên thư mục Mirror-Cloud")
             echo "GDRIVE_LINK=${GDRIVE_LINK}" >> $GITHUB_ENV
           fi
-          if [ "$UPLOAD_HF" = "true" ]; then
+          if [ "$HF_SUCCESS" -eq 1 ]; then
             echo "HF_REPO=https://huggingface.co/${HF_REPO_NAME}/tree/main" >> $GITHUB_ENV
           fi
-          if [ "$UPLOAD_IA" = "true" ]; then
+          if [ "$IA_SUCCESS" -eq 1 ]; then
             echo "IA_LINK=https://archive.org/details/${ITEM_ID}" >> $GITHUB_ENV
           fi
 
@@ -297,9 +342,9 @@ jobs:
           echo "             WORKFLOW REPORT              "
           echo "=========================================="
 
-          if [ "${{ job.status }}" == "success" ]; then
+          if [ -n "${GDRIVE_LINK:-}" ] || [ -s pd_links.txt ] || [ -n "${HF_REPO:-}" ] || [ -n "${IA_LINK:-}" ]; then
             {
-              echo "### ✅ Mirror Completed Successfully"
+              echo "### ✅ Mirror Completed"
               echo ""
               echo "- **Link gốc:** [${{ github.event.inputs.file_url }}](${{ github.event.inputs.file_url }})"
               if [ -n "${GDRIVE_LINK:-}" ]; then
@@ -315,12 +360,22 @@ jobs:
               if [ -n "${IA_LINK:-}" ]; then
                 echo "- **Archive.org Details:** [Xem trên Archive](${IA_LINK})"
               fi
+              if [ -s upload_errors.txt ]; then
+                echo ""
+                echo "#### ⚠️ Các mục gặp lỗi (đã bỏ qua để tiếp tục):"
+                cat upload_errors.txt
+              fi
             } >> $GITHUB_STEP_SUMMARY
           else
             {
               echo "### ❌ Mirror Failed"
               echo ""
               echo "- **Link gốc:** [${{ github.event.inputs.file_url }}](${{ github.event.inputs.file_url }})"
-              echo "- Quá trình tải hoặc đồng bộ file gặp lỗi. Vui lòng kiểm tra lại log chi tiết."
+              echo "- Quá trình tải hoặc upload lên tất cả các host đều thất bại."
+              if [ -s upload_errors.txt ]; then
+                echo ""
+                echo "#### Chi tiết lỗi:"
+                cat upload_errors.txt
+              fi
             } >> $GITHUB_STEP_SUMMARY
           fi
