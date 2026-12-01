@@ -1,4 +1,4 @@
-name: mirror-cloud Choice (Multi-Host Gdrive, Pixeldrain, Gofile, HuggingFace & archive.org)
+name: Mirror-Cloud Choice (Multi-Host Gdrive, Pixeldrain, Gofile, HuggingFace & archive.org)
 
 on:
   workflow_dispatch:
@@ -239,7 +239,7 @@ jobs:
             exit 1
           fi
 
-          MAX_PD_BYTES=6442450944 # 6 GB
+          MAX_PD_BYTES=10737418240 # 10 GB
           HAS_ERROR=0
 
           upload_single_pd() {
@@ -254,16 +254,16 @@ jobs:
               --data-binary @"$target_file" \
               "https://pixeldrain.com/api/file/${encoded_name}" || echo "{}")
 
-            local ok=$(echo "$resp" | jq -r '.success // false' 2>/dev/null || echo "false")
             local pd_id=$(echo "$resp" | jq -r '.id // empty' 2>/dev/null || echo "")
+            local err_msg=$(echo "$resp" | jq -r '.message // .value // empty' 2>/dev/null || echo "")
 
-            if [ "$ok" = "true" ] && [ -n "$pd_id" ]; then
+            if [ -n "$pd_id" ]; then
               local pd_url="https://pixeldrain.com/u/${pd_id}"
               echo "✅ Pixeldrain hoàn tất ($display_name)! 🔗 Link: ${pd_url}"
               echo "- **${display_name}**: [${pd_url}](${pd_url})" >> pd_links.txt
             else
-              echo "⚠️ Lỗi upload Pixeldrain ($display_name): $resp"
-              echo "- **Pixeldrain ($display_name):** Upload thất bại" >> upload_errors.txt
+              echo "⚠️ Lỗi upload Pixeldrain ($display_name): ${err_msg:-$resp}"
+              echo "- **Pixeldrain ($display_name):** ${err_msg:-Upload thất bại}" >> upload_errors.txt
               HAS_ERROR=1
             fi
           }
@@ -273,9 +273,9 @@ jobs:
             FILE_SIZE=$(stat -c%s "$file_path")
 
             if [ "$FILE_SIZE" -gt "$MAX_PD_BYTES" ]; then
-              echo "✂️ File $relative_name > 6GB, tự động chia thành các phần 5GB để upload Pixeldrain..."
+              echo "✂️ File $relative_name > 10GB, tự động chia thành các phần 9GB để upload Pixeldrain..."
               mkdir -p pd_split_tmp
-              split -b 5G -d -a 3 --additional-suffix="" "$file_path" "pd_split_tmp/$(basename "$file_path")."
+              split -b 9G -d -a 3 --additional-suffix="" "$file_path" "pd_split_tmp/$(basename "$file_path")."
               for part_file in pd_split_tmp/*; do
                 part_name="$(dirname "$relative_name")/$(basename "$part_file")"
                 part_name="${part_name#./}"
@@ -290,7 +290,6 @@ jobs:
           done < <(find work_dir -type f -print0)
 
           [ "$HAS_ERROR" -eq 0 ]
-
 
       - name: 4. Upload to Gofile
         if: inputs.upload_to_gofile == true
