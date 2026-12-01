@@ -239,7 +239,7 @@ jobs:
             exit 1
           fi
 
-          MAX_PD_BYTES=5368709120 # 5 GB
+          MAX_PD_BYTES=6442450944 # 6 GB
           HAS_ERROR=0
 
           upload_single_pd() {
@@ -273,7 +273,7 @@ jobs:
             FILE_SIZE=$(stat -c%s "$file_path")
 
             if [ "$FILE_SIZE" -gt "$MAX_PD_BYTES" ]; then
-              echo "✂️ File $relative_name > 5GB, tự động chia thành các phần 4GB để upload Pixeldrain..."
+              echo "✂️ File $relative_name > 6GB, tự động chia thành các phần 4GB để upload Pixeldrain..."
               mkdir -p pd_split_tmp
               split -b 4G -d -a 3 --additional-suffix="" "$file_path" "pd_split_tmp/$(basename "$file_path")."
               for part_file in pd_split_tmp/*; do
