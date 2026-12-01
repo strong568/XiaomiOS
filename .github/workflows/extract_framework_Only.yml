@@ -19,6 +19,11 @@ on:
         type: boolean
         required: false
         default: false
+      include_powerkeeper:
+        description: 'Lấy thêm PowerKeeper.apk (system_ext/app hoặc system/app)'
+        type: boolean
+        required: false
+        default: false
       include_product_overlay:
         description: 'Lấy thêm product/overlay (product/overlay)'
         type: boolean
@@ -438,14 +443,16 @@ jobs:
           sudo env GITHUB_ENV="$GITHUB_ENV" GITHUB_OUTPUT="$GITHUB_OUTPUT" bash frameworkExtract.sh stock "${{ env.STOCK_BASEROM }}"
 
       - name: Append Optional Files & Folders
-        if: ${{ inputs.include_settings || inputs.include_product_overlay || inputs.include_product_etc }}
+        if: ${{ inputs.include_settings || inputs.include_powerkeeper || inputs.include_product_overlay || inputs.include_product_etc }}
         env:
           INC_SETTINGS: ${{ inputs.include_settings }}
+          INC_POWERKEEPER: ${{ inputs.include_powerkeeper }}
           INC_OVERLAY: ${{ inputs.include_product_overlay }}
           INC_ETC: ${{ inputs.include_product_etc }}
         run: |
           sudo env \
             INC_SETTINGS="$INC_SETTINGS" \
+            INC_POWERKEEPER="$INC_POWERKEEPER" \
             INC_OVERLAY="$INC_OVERLAY" \
             INC_ETC="$INC_ETC" \
             DUMP_STOCK_PATH="${{ env.DUMP_STOCK_PATH }}" \
@@ -471,14 +478,23 @@ jobs:
               cp -rf "$src_item" "$tmp_dir/$rel_path"
               echo "[FOUND] Đã thêm $rel_path vào gói Framework"
               has_added=true
+              return 0
             else
               echo "[WARNING] Không tìm thấy đường dẫn: $rel_path"
+              return 1
             fi
           }
 
-          [ "$INC_SETTINGS" == "true" ] && copy_item "system_ext/priv-app/Settings/Settings.apk"
-          [ "$INC_OVERLAY" == "true" ] && copy_item "product/overlay"
-          [ "$INC_ETC" == "true" ] && copy_item "product/etc"
+          [ "$INC_SETTINGS" == "true" ] && copy_item "system_ext/priv-app/Settings/Settings.apk" || true
+
+          if [ "$INC_POWERKEEPER" == "true" ]; then
+            if ! copy_item "system_ext/app/PowerKeeper/PowerKeeper.apk"; then
+              copy_item "system/app/PowerKeeper/PowerKeeper.apk" || true
+            fi
+          fi
+
+          [ "$INC_OVERLAY" == "true" ] && copy_item "product/overlay" || true
+          [ "$INC_ETC" == "true" ] && copy_item "product/etc" || true
 
           if [ "$has_added" == "true" ]; then
             pushd "$tmp_dir" > /dev/null
@@ -504,6 +520,7 @@ jobs:
           RAW_CHANGELOG: ${{ inputs.rom_changelog }}
           INPUT_URL: ${{ inputs.input_url }}
           INC_SETTINGS: ${{ inputs.include_settings }}
+          INC_POWERKEEPER: ${{ inputs.include_powerkeeper }}
           INC_OVERLAY: ${{ inputs.include_product_overlay }}
           INC_ETC: ${{ inputs.include_product_etc }}
           BUILDER_NAME: ${{ inputs.builder_name }}
@@ -521,6 +538,7 @@ jobs:
             echo "### Chi tiết trích xuất"
             echo "- **URL nguồn:** \`$INPUT_URL\`"
             echo "- **Kèm Settings.apk:** \`$INC_SETTINGS\`"
+            echo "- **Kèm PowerKeeper.apk:** \`$INC_POWERKEEPER\`"
             echo "- **Kèm product/overlay:** \`$INC_OVERLAY\`"
             echo "- **Kèm product/etc:** \`$INC_ETC\`"
             echo "- **Người thực hiện:** \`$BUILDER_NAME\`"
