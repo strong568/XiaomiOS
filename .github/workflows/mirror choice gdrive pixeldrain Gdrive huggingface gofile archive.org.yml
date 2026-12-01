@@ -55,7 +55,7 @@ jobs:
         run: |
           sudo apt update
           sudo apt install -y python3-pip aria2 wget curl jq
-          curl https://rclone.org/install.sh | sudo bash
+          curl -fsSL https://rclone.org/install.sh | sudo bash
           pip3 install --no-cache-dir --break-system-packages gdown internetarchive huggingface_hub || \
           pip3 install --no-cache-dir gdown internetarchive huggingface_hub
           echo "$HOME/.local/bin" >> $GITHUB_PATH
@@ -67,6 +67,15 @@ jobs:
           IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
           INPUT_IA_ID: ${{ github.event.inputs.ia_item_id }}
         run: |
+          if [ "${{ inputs.upload_to_gdrive }}" != "true" ] && \
+             [ "${{ inputs.upload_to_pd }}" != "true" ] && \
+             [ "${{ inputs.upload_to_gofile }}" != "true" ] && \
+             [ "${{ inputs.upload_to_hf }}" != "true" ] && \
+             [ "${{ inputs.upload_to_ia }}" != "true" ]; then
+            echo "❌ Bạn chưa chọn bất kỳ host upload nào!"
+            exit 1
+          fi
+
           mkdir -p work_dir
           > gdrive_links.txt
           > pd_links.txt
@@ -237,7 +246,13 @@ jobs:
             echo "🚀 Đang tải lên Pixeldrain: $relative_name..."
 
             ENCODED_NAME=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$file_basename")
-            RESPONSE=$(curl -s -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$file_path" "https://pixeldrain.com/api/file/${ENCODED_NAME}" || echo "{}")
+            RESPONSE=$(curl --progress-bar --connect-timeout 30 --max-time 1800 \
+              -u ":${PIXELDRAIN_API_KEY}" \
+              -X PUT \
+              --data-binary @"$file_path" \
+              "https://pixeldrain.com/api/file/${ENCODED_NAME}" || echo "{}")
+            echo ""
+
             SUCCESS=$(echo "$RESPONSE" | jq -r '.success // false' 2>/dev/null || echo "false")
             PD_ID=$(echo "$RESPONSE" | jq -r '.id // empty' 2>/dev/null || echo "")
 
@@ -286,7 +301,13 @@ jobs:
             relative_name="${file_path#work_dir/}"
             echo "🚀 Đang tải lên Gofile: $relative_name..."
 
-            RESPONSE=$(curl -s "${AUTH_HEADER[@]}" -F "file=@${file_path}" "${FOLDER_OPT[@]}" "https://${SERVER}.gofile.io/contents/uploadfile" || echo "{}")
+            RESPONSE=$(curl --progress-bar --connect-timeout 30 --max-time 1800 \
+              "${AUTH_HEADER[@]}" \
+              -F "file=@${file_path}" \
+              "${FOLDER_OPT[@]}" \
+              "https://${SERVER}.gofile.io/contents/uploadfile" || echo "{}")
+            echo ""
+
             STATUS=$(echo "$RESPONSE" | jq -r '.status // empty' 2>/dev/null || echo "")
             DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage // empty' 2>/dev/null || echo "")
 
