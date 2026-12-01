@@ -1,4 +1,4 @@
-name: mirror-cloud choice (Gdrive, Pixeldrain, HuggingFace & archive.org)
+name: mirror-cloud Choice (Gdrive, Pixeldrain, HuggingFace & archive.org)
 
 on:
   workflow_dispatch:
