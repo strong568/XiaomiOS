@@ -7,11 +7,6 @@ on:
         description: "Google Drive / Pixeldrain / Direct download link"
         required: true
 
-      ia_item_id:
-        description: "Archive.org Item ID"
-        required: true
-        default: "mirror-cloud"
-
       upload_pixeldrain:
         description: "Upload lên Pixeldrain?"
         type: boolean
@@ -23,6 +18,17 @@ on:
         type: boolean
         required: false
         default: true
+
+      upload_archive:
+        description: "Upload lên Archive.org?"
+        type: boolean
+        required: false
+        default: true
+
+      ia_item_id:
+        description: "Archive.org Item ID"
+        required: false
+        default: "mirror-cloud"
 
 jobs:
   mirror:
@@ -190,6 +196,7 @@ jobs:
 
 
       - name: Upload to Archive.org
+        if: ${{ inputs.upload_archive }}
         continue-on-error: true
         env:
           IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
@@ -201,7 +208,7 @@ jobs:
             echo "⚠️ CẢNH BÁO: Không tìm thấy IA_ACCESS_KEY hoặc IA_SECRET_KEY trong Secrets, bỏ qua bước này!"
           else
             INPUT_ID="${{ github.event.inputs.ia_item_id }}"
-            if [ "$INPUT_ID" == "mirror-cloud" ]; then
+            if [ -z "$INPUT_ID" ] || [ "$INPUT_ID" == "mirror-cloud" ]; then
               ITEM_ID="mirror-cloud-$(date +%Y%m%d%H%M%S)"
             else
               ITEM_ID="$INPUT_ID"
@@ -230,7 +237,7 @@ jobs:
       - name: Workflow Summary & Notification
         if: always()
         run: |
-          ITEM_ID="${ACTUAL_ITEM_ID:-${{ github.event.inputs.ia_item_id }}}"
+          ITEM_ID="${ACTUAL_ITEM_ID:-N/A}"
 
           echo "=========================================="
           echo "             WORKFLOW REPORT              "
@@ -260,22 +267,20 @@ jobs:
               fi
               if [ -n "${IA_LINK:-}" ]; then
                 echo "- **Archive.org Download:** [Tải từ Archive.org](${IA_LINK})"
+                echo "- **Archive.org Item ID:** \`$ITEM_ID\`"
               fi
               echo "- **File Name:** \`${FILE_NAME}\`"
               echo "- **File Size:** \`${FILE_SIZE} bytes\`"
-              echo "- **Archive.org Item ID:** \`$ITEM_ID\`"
             } >> $GITHUB_STEP_SUMMARY
           else
             echo "TRẠNG THÁI   : THẤT BẠI (FAILED)"
             echo "LINK GỐC     : ${{ github.event.inputs.file_url }}"
-            echo "ITEM ID      : $ITEM_ID"
             echo "=========================================="
 
             {
               echo "### ❌ ROM Mirror Failed"
               echo ""
               echo "- **Link gốc (Input):** [${{ github.event.inputs.file_url }}](${{ github.event.inputs.file_url }})"
-              echo "- **Item ID:** \`$ITEM_ID\`"
-              echo "- *Tải file hoặc upload lên tất cả các host đều thất bại. Vui lòng kiểm tra lại log chi tiết ở các bước trên.*"
+              echo "- *Tải file hoặc upload lên tất cả các host được chọn đều thất bại. Vui lòng kiểm tra lại log chi tiết ở các bước trên.*"
             } >> $GITHUB_STEP_SUMMARY
           fi
