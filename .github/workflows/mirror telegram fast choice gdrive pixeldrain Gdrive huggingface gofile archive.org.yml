@@ -7,11 +7,6 @@ on:
         description: "Google Drive / Telegram (t.me/...) / Pixeldrain / Direct link"
         required: true
 
-      extract_split_archives:
-        description: "Tự động giải nén nếu nguồn là file chia nhỏ (.001, .002...)"
-        type: boolean
-        default: false
-
       upload_to_gdrive:
         description: "Tải lên Google Drive"
         type: boolean
@@ -64,7 +59,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt update
-          sudo apt install -y python3-pip aria2 wget curl jq p7zip-full
+          sudo apt install -y python3-pip aria2 wget curl jq
           curl -fsSL https://rclone.org/install.sh | sudo bash
           pip3 install --no-cache-dir --break-system-packages gdown internetarchive huggingface_hub telethon cryptg || \
           pip3 install --no-cache-dir gdown internetarchive huggingface_hub telethon cryptg
@@ -338,19 +333,17 @@ jobs:
             cd ..
           fi
 
-          # Tự động giải nén file chia nhỏ (.001) nếu bật tùy chọn extract_split_archives
-          if [ "${{ inputs.extract_split_archives }}" == "true" ]; then
-            FIRST_PART=$(find work_dir -maxdepth 1 -type f -name "*.001" | head -n 1)
-            if [ -n "$FIRST_PART" ]; then
-              echo "📦 Phát hiện file chia nhỏ ($FIRST_PART), đang giải nén..."
-              if 7z x "$FIRST_PART" -owork_dir/ -y; then
-                rm -f work_dir/*.0[0-9][0-9]
-                echo "✅ Đã giải nén xong và xóa các part tạm!"
-              else
-                echo "⚠️ Giải nén thất bại, giữ nguyên các part gốc để upload."
-              fi
+          # Tự động phát hiện file chia nhỏ (.001, .002...) -> ghép lại thành 1 file duy nhất, KHÔNG giải nén
+          while IFS= read -r -d '' first_part; do
+            merged_file="${first_part%.001}"
+            echo "🧩 Phát hiện file chia nhỏ: $(basename "$first_part") -> Đang ghép thành $(basename "$merged_file")..."
+            if cat "${merged_file}".[0-9][0-9][0-9] > "$merged_file"; then
+              rm -f "${merged_file}".[0-9][0-9][0-9]
+              echo "✅ Đã ghép hoàn chỉnh: $(basename "$merged_file") và xóa các phần lẻ!"
+            else
+              echo "⚠️ Lỗi khi ghép file $(basename "$merged_file"), giữ nguyên các phần gốc."
             fi
-          fi
+          done < <(find work_dir -type f -name "*.001" -print0)
 
           FILE_COUNT=$(find work_dir -type f | wc -l)
           if [ "$FILE_COUNT" -eq 0 ]; then
