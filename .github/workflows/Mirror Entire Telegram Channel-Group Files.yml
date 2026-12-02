@@ -1,0 +1,370 @@
+name: Mirror Entire Telegram Channel/Group Files
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel_url:
+        description: "Link hoặc username kênh/nhóm Telegram (VD: https://t.me/freesatcourse)"
+        required: true
+        default: "https://t.me/freesatcourse"
+
+      target_folder_name:
+        description: "Tên thư mục lưu trên Google Drive / HuggingFace"
+        required: true
+        default: "FreeDSATCourse"
+
+      batch_size:
+        description: "Số file tải & upload mỗi đợt (nên để 20-30 để tránh tràn ổ cứng)"
+        required: true
+        default: "25"
+
+      skip_recent:
+        description: "Bỏ qua N file mới nhất (dùng khi chạy tiếp đợt sau nếu bị ngắt giữa chừng)"
+        required: true
+        default: "0"
+
+      max_files:
+        description: "Tổng số file tối đa cần lấy (0 = lấy toàn bộ kênh)"
+        required: true
+        default: "0"
+
+      upload_to_gdrive:
+        description: "Tải lên Google Drive"
+        type: boolean
+        default: true
+
+      upload_to_pd:
+        description: "Tải lên Pixeldrain (không nên bật với 394 file lẻ vì dễ dính rate-limit)"
+        type: boolean
+        default: false
+
+      upload_to_gofile:
+        description: "Tải lên Gofile (gom tất cả vào 1 thư mục Gofile chung)"
+        type: boolean
+        default: true
+
+      upload_to_hf:
+        description: "Tải lên Hugging Face"
+        type: boolean
+        default: true
+
+      upload_to_ia:
+        description: "Tải lên Archive.org (gom tất cả vào 1 Item ID)"
+        type: boolean
+        default: false
+
+      ia_item_id:
+        description: "Archive.org Item ID (nếu chọn upload Archive)"
+        required: false
+        default: "freesatcourse-archive"
+
+concurrency:
+  group: mirror-telegram-session
+  cancel-in-progress: false
+
+jobs:
+  mirror-channel:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          echo "🧹 Dọn dẹp runner để giải phóng ~30GB dung lượng trống..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y python3-pip wget curl jq
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          pip3 install --no-cache-dir --break-system-packages telethon cryptg huggingface_hub internetarchive || \
+          pip3 install --no-cache-dir telethon cryptg huggingface_hub internetarchive
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Setup Configurations & Environment
+        env:
+          RCLONE_CONFIG_DATA: ${{ secrets.RCLONE_CONFIG }}
+          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+          INPUT_IA_ID: ${{ github.event.inputs.ia_item_id }}
+        run: |
+          if [ -n "${RCLONE_CONFIG_DATA:-}" ]; then
+            mkdir -p ~/.config/rclone
+            echo "$RCLONE_CONFIG_DATA" > ~/.config/rclone/rclone.conf
+            echo "HAS_RCLONE=1" >> $GITHUB_ENV
+          else
+            echo "HAS_RCLONE=0" >> $GITHUB_ENV
+          fi
+
+          if [ -n "${IA_ACCESS_KEY:-}" ] && [ -n "${IA_SECRET_KEY:-}" ]; then
+            mkdir -p ~/.config
+            printf "[s3]\naccess = %s\nsecret = %s\n" "${IA_ACCESS_KEY}" "${IA_SECRET_KEY}" > ~/.config/ia.ini
+          fi
+
+          if [ -z "$INPUT_IA_ID" ]; then
+            echo "ITEM_ID=tg-channel-$(date +%Y%m%d%H%M%S)" >> $GITHUB_ENV
+          else
+            echo "ITEM_ID=$INPUT_IA_ID" >> $GITHUB_ENV
+          fi
+
+          echo "HF_REPO_NAME=Strong568/Mirror-Cloud" >> $GITHUB_ENV
+          > gdrive_links.txt
+          > pd_links.txt
+          > gofile_links.txt
+          > hf_links.txt
+          > ia_links.txt
+          > upload_errors.txt
+
+      - name: Download & Mirror All Channel Files in Batches
+        env:
+          CHANNEL_URL: ${{ github.event.inputs.channel_url }}
+          FOLDER_NAME: ${{ github.event.inputs.target_folder_name }}
+          BATCH_SIZE: ${{ github.event.inputs.batch_size }}
+          SKIP_RECENT: ${{ github.event.inputs.skip_recent }}
+          MAX_FILES: ${{ github.event.inputs.max_files }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ] || [ -z "${TG_STRING_SESSION:-}" ]; then
+            echo "❌ Thiếu TG_API_ID / TG_API_HASH / TG_STRING_SESSION trong GitHub Secrets!"
+            exit 1
+          fi
+
+          # Tạo thư mục chung trên Gofile nếu bật upload Gofile và chưa có GOFILE_FOLDER_ID
+          ACTIVE_GOFILE_FOLDER="${GOFILE_FOLDER_ID:-}"
+          if [ "${{ inputs.upload_to_gofile }}" == "true" ] && [ -z "$ACTIVE_GOFILE_FOLDER" ] && [ -n "${GOFILE_TOKEN:-}" ]; then
+            ACC_INFO=$(curl -s -H "Authorization: Bearer ${GOFILE_TOKEN}" "https://api.gofile.io/accounts/getid")
+            ACC_ID=$(echo "$ACC_INFO" | jq -r '.data.id // empty')
+            if [ -n "$ACC_ID" ]; then
+              ROOT_INFO=$(curl -s -H "Authorization: Bearer ${GOFILE_TOKEN}" "https://api.gofile.io/accounts/${ACC_ID}")
+              ROOT_FOLDER=$(echo "$ROOT_INFO" | jq -r '.data.rootFolder // empty')
+              if [ -n "$ROOT_FOLDER" ]; then
+                NEW_FOLDER=$(curl -s -X POST -H "Authorization: Bearer ${GOFILE_TOKEN}" \
+                  -H "Content-Type: application/json" \
+                  -d "{\"parentFolderId\":\"${ROOT_FOLDER}\",\"folderName\":\"${FOLDER_NAME}\"}" \
+                  "https://api.gofile.io/contents/createFolder")
+                ACTIVE_GOFILE_FOLDER=$(echo "$NEW_FOLDER" | jq -r '.data.id // empty')
+                GOFILE_FOLDER_CODE=$(echo "$NEW_FOLDER" | jq -r '.data.code // empty')
+                [ -n "$GOFILE_FOLDER_CODE" ] && echo "GOFILE_MASTER_LINK=https://gofile.io/d/${GOFILE_FOLDER_CODE}" >> $GITHUB_ENV
+              fi
+            fi
+          fi
+
+          # Viết script upload 1 batch để Python gọi lại sau mỗi lô tải xong
+          cat << 'UPLOAD_SCRIPT' > upload_batch.sh
+          #!/usr/bin/env bash
+          set -e
+          BATCH_NUM="$1"
+          echo "🚀 [Đợt $BATCH_NUM] Bắt đầu upload $(find work_dir -type f | wc -l) file..."
+
+          # 1. Google Drive
+          if [ "${{ inputs.upload_to_gdrive }}" == "true" ]; then
+            if [ "$HAS_RCLONE" -eq 1 ]; then
+              if rclone copy "work_dir/" "gdrive:Mirror-Cloud/${FOLDER_NAME}" --transfers=8 --drive-chunk-size 64M --stats=10s --stats-one-line; then
+                GDRIVE_LINK=$(rclone link "gdrive:Mirror-Cloud/${FOLDER_NAME}" 2>/dev/null || echo "")
+                [ -n "$GDRIVE_LINK" ] && echo "GDRIVE_MASTER_LINK=$GDRIVE_LINK" >> $GITHUB_ENV
+              else
+                echo "- **Đợt $BATCH_NUM (Google Drive):** Lỗi upload Rclone" >> upload_errors.txt
+              fi
+            else
+              echo "- **Google Drive:** Chưa cấu hình RCLONE_CONFIG" >> upload_errors.txt
+            fi
+          fi
+
+          # 2. Hugging Face (gom theo thư mục con trong repo)
+          if [ "${{ inputs.upload_to_hf }}" == "true" ]; then
+            if [ -n "${HF_TOKEN:-}" ]; then
+              if python3 -c '
+          import os
+          from huggingface_hub import HfApi
+          HfApi(token=os.environ["HF_TOKEN"]).upload_folder(
+              folder_path="work_dir",
+              path_in_repo=os.environ["FOLDER_NAME"],
+              repo_id=os.environ["HF_REPO_NAME"],
+              repo_type="model",
+              commit_message=f"Upload batch {os.environ.get(\"CURRENT_BATCH\", \"\")}"
+          )
+          '; then
+                echo "HF_MASTER_LINK=https://huggingface.co/${HF_REPO_NAME}/tree/main/${FOLDER_NAME}" >> $GITHUB_ENV
+              else
+                echo "- **Đợt $BATCH_NUM (Hugging Face):** Upload thất bại" >> upload_errors.txt
+              fi
+            fi
+          fi
+
+          # 3. Gofile
+          if [ "${{ inputs.upload_to_gofile }}" == "true" ]; then
+            SERVER=$(curl -s https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
+            [ -z "$SERVER" ] && SERVER="store1"
+            AUTH_HEADER=()
+            [ -n "${GOFILE_TOKEN:-}" ] && AUTH_HEADER=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
+            FOLDER_OPT=()
+            [ -n "${ACTIVE_GOFILE_FOLDER:-}" ] && FOLDER_OPT=(-F "folderId=${ACTIVE_GOFILE_FOLDER}")
+
+            while IFS= read -r -d '' file_path; do
+              fname=$(basename "$file_path")
+              RESP=$(curl -s --connect-timeout 30 --max-time 1800 "${AUTH_HEADER[@]}" -F "file=@${file_path}" "${FOLDER_OPT[@]}" "https://${SERVER}.gofile.io/contents/uploadfile" || echo "{}")
+              STATUS=$(echo "$RESP" | jq -r '.status // empty' 2>/dev/null || echo "")
+              DL_PAGE=$(echo "$RESP" | jq -r '.data.downloadPage // empty' 2>/dev/null || echo "")
+              if [ "$STATUS" = "ok" ] && [ -n "$DL_PAGE" ]; then
+                echo "- **${fname}**: [${DL_PAGE}](${DL_PAGE})" >> gofile_links.txt
+              else
+                echo "- **Gofile (${fname}):** Upload thất bại" >> upload_errors.txt
+              fi
+            done < <(find work_dir -type f -print0)
+          fi
+
+          # 4. Pixeldrain
+          if [ "${{ inputs.upload_to_pd }}" == "true" ] && [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
+            while IFS= read -r -d '' file_path; do
+              fname=$(basename "$file_path")
+              enc=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$fname")
+              resp=$(curl -s --connect-timeout 30 --max-time 1800 -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$file_path" "https://pixeldrain.com/api/file/${enc}" || echo "{}")
+              pd_id=$(echo "$resp" | jq -r '.id // empty' 2>/dev/null || echo "")
+              if [ -n "$pd_id" ]; then
+                echo "- **${fname}**: [https://pixeldrain.com/u/${pd_id}](https://pixeldrain.com/u/${pd_id})" >> pd_links.txt
+              else
+                echo "- **Pixeldrain (${fname}):** Upload thất bại" >> upload_errors.txt
+              fi
+            done < <(find work_dir -type f -print0)
+          fi
+
+          # 5. Archive.org
+          if [ "${{ inputs.upload_to_ia }}" == "true" ] && [ -f ~/.config/ia.ini ]; then
+            while IFS= read -r -d '' file_path; do
+              fname=$(basename "$file_path")
+              if ia upload "$ITEM_ID" "$file_path" --remote-name="$fname" --metadata="mediatype:texts" --retries=3; then
+                echo "IA_MASTER_LINK=https://archive.org/details/${ITEM_ID}" >> $GITHUB_ENV
+              else
+                echo "- **Archive.org (${fname}):** Upload thất bại" >> upload_errors.txt
+              fi
+            done < <(find work_dir -type f -print0)
+          fi
+          UPLOAD_SCRIPT
+          chmod +x upload_batch.sh
+
+          export ACTIVE_GOFILE_FOLDER
+
+          # Script Python quét toàn bộ tab File (InputMessagesFilterDocument) của kênh/nhóm
+          python3 -u - << 'EOF'
+          import os, re, sys, time, shutil, asyncio, subprocess
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.tl.types import InputMessagesFilterDocument
+
+          raw_channel = os.environ["CHANNEL_URL"].strip().rstrip('/')
+          m = re.search(r't\.me/(?:\+|joinchat/)?([^/?]+)', raw_channel)
+          target_chat = m.group(1) if m else raw_channel
+
+          batch_size = max(1, int(os.environ.get("BATCH_SIZE", "25")))
+          skip_recent = max(0, int(os.environ.get("SKIP_RECENT", "0")))
+          max_files = max(0, int(os.environ.get("MAX_FILES", "0")))
+
+          client = TelegramClient(
+              StringSession(os.environ["TG_STRING_SESSION"]),
+              int(os.environ["TG_API_ID"]),
+              os.environ["TG_API_HASH"]
+          )
+
+          def run_upload(batch_num):
+              env = os.environ.copy()
+              env["CURRENT_BATCH"] = str(batch_num)
+              subprocess.run(["bash", "upload_batch.sh", str(batch_num)], env=env, check=False)
+
+          async def main():
+              await client.start()
+              entity = await client.get_entity(target_chat)
+              print(f"📡 Đã kết nối tới: {getattr(entity, 'title', target_chat)}")
+
+              os.makedirs("work_dir", exist_ok=True)
+              seen_names = set()
+              scanned = 0
+              downloaded_total = 0
+              in_batch = 0
+              batch_num = 1
+
+              # Lọc chính xác tab "File" (Document) giống như trong ứng dụng Telegram
+              async for msg in client.iter_messages(entity, filter=InputMessagesFilterDocument):
+                  if not msg.file:
+                      continue
+
+                  scanned += 1
+                  if scanned <= skip_recent:
+                      continue
+
+                  orig_name = msg.file.name or f"file_{msg.id}"
+                  # Tránh ghi đè nếu 2 tin nhắn có cùng tên file
+                  safe_name = orig_name
+                  if safe_name in seen_names:
+                      base, ext = os.path.splitext(orig_name)
+                      safe_name = f"{base}_{msg.id}{ext}"
+                  seen_names.add(safe_name)
+
+                  size_mb = (msg.file.size or 0) / (1024 ** 2)
+                  print(f"⬇️ [{downloaded_total + 1}] Đang tải: {safe_name} ({size_mb:.1f} MB)...")
+                  await client.download_media(msg, file=f"work_dir/{safe_name}")
+
+                  downloaded_total += 1
+                  in_batch += 1
+
+                  # Đủ 1 lô -> upload ngay và dọn work_dir
+                  if in_batch >= batch_size:
+                      run_upload(batch_num)
+                      shutil.rmtree("work_dir", ignore_errors=True)
+                      os.makedirs("work_dir", exist_ok=True)
+                      in_batch = 0
+                      batch_num += 1
+
+                  if max_files > 0 and downloaded_total >= max_files:
+                      break
+
+              # Upload nốt các file lẻ của đợt cuối cùng
+              if in_batch > 0:
+                  run_upload(batch_num)
+                  shutil.rmtree("work_dir", ignore_errors=True)
+
+              print(f"🎉 Hoàn tất toàn bộ! Tổng số file đã tải & mirror: {downloaded_total}")
+              await client.disconnect()
+
+          asyncio.run(main())
+          EOF
+
+      - name: Workflow Summary
+        if: always()
+        run: |
+          rm -rf work_dir
+          {
+            echo "### ✅ Mirror Channel/Group Completed"
+            echo ""
+            echo "- **Nguồn Telegram:** [${{ github.event.inputs.channel_url }}](${{ github.event.inputs.channel_url }})"
+            echo "- **Thư mục lưu trữ:** \`${{ github.event.inputs.target_folder_name }}\`"
+            [ -n "${GDRIVE_MASTER_LINK:-}" ] && echo "- **Google Drive Folder:** [Mở thư mục](${GDRIVE_MASTER_LINK})"
+            [ -n "${HF_MASTER_LINK:-}" ] && echo "- **Hugging Face Folder:** [Duyệt toàn bộ file](${HF_MASTER_LINK})"
+            [ -n "${GOFILE_MASTER_LINK:-}" ] && echo "- **Gofile Folder:** [Mở thư mục chung](${GOFILE_MASTER_LINK})"
+            [ -n "${IA_MASTER_LINK:-}" ] && echo "- **Archive.org Item:** [Trang lưu trữ](${IA_MASTER_LINK})"
+
+            if [ -s gofile_links.txt ] && [ -z "${GOFILE_MASTER_LINK:-}" ]; then
+              echo "- **Gofile Links:**"
+              sed 's/^/  /' gofile_links.txt
+            fi
+
+            if [ -s pd_links.txt ]; then
+              echo "- **Pixeldrain Links:**"
+              sed 's/^/  /' pd_links.txt
+            fi
+
+            if [ -s upload_errors.txt ]; then
+              echo ""
+              echo "#### ⚠️ Các mục gặp lỗi:"
+              cat upload_errors.txt
+            fi
+          } >> $GITHUB_STEP_SUMMARY
