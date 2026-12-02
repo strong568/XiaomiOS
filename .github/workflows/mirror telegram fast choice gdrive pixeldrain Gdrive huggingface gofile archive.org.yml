@@ -153,7 +153,7 @@ jobs:
             # ------------------------------------------------------------------
             # 1. DOWNLOAD FILES
             # ------------------------------------------------------------------
-            # A. TELEGRAM (Đa luồng 6 kết nối hỗ trợ cả cùng DC và khác DC)
+            # A. TELEGRAM (Đa luồng 6 kết nối + hiện số MB đã tải ở cả 2 chế độ)
             if echo "$RAW_URL" | grep -qE "t\.me\/"; then
               echo "📦 Nguồn: Telegram (Chế độ tải đa luồng 6 workers)"
               if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ] || [ -z "${TG_STRING_SESSION:-}" ]; then
@@ -207,7 +207,6 @@ jobs:
               start_t = time.time()
               last_log = [start_t]
 
-              # Tạo 6 kết nối MTProto độc lập: dùng trực tiếp auth_key nếu cùng DC, hoặc export nếu khác DC
               senders = []
               dc = await client._get_dc(dc_id)
               for _ in range(workers):
@@ -238,10 +237,12 @@ jobs:
                               downloaded[0] += len(data)
 
                               now = time.time()
-                              if now - last_log[0] >= 8 or downloaded[0] >= file_size:
+                              if now - last_log[0] >= 5 or downloaded[0] >= file_size:
+                                  dl_mb = downloaded[0] / (1024 ** 2)
+                                  tot_mb = file_size / (1024 ** 2)
                                   pct = downloaded[0] / file_size * 100
-                                  speed = (downloaded[0] / (1024 ** 2)) / max(now - start_t, 0.1)
-                                  print(f"   ⚡ {fname}: {pct:.1f}% ({downloaded[0]/(1024**2):.0f}/{file_size/(1024**2):.0f} MB) - {speed:.1f} MB/s")
+                                  speed = dl_mb / max(now - start_t, 0.1)
+                                  print(f"   ⚡ {fname}: Đã tải {dl_mb:.1f} MB / {tot_mb:.1f} MB ({pct:.1f}%) - {speed:.1f} MB/s")
                                   last_log[0] = now
                           except Exception:
                               await asyncio.sleep(1)
@@ -257,7 +258,7 @@ jobs:
                       pass
 
               avg_speed = (file_size / (1024 ** 2)) / max(time.time() - start_t, 0.1)
-              print(f"✅ Hoàn tất: {fname} (Tốc độ TB: {avg_speed:.1f} MB/s)")
+              print(f"✅ Hoàn tất: {fname} ({file_size/(1024**2):.1f} MB - Tốc độ TB: {avg_speed:.1f} MB/s)")
 
           async def main():
               client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
@@ -276,12 +277,27 @@ jobs:
               for item in targets:
                   if item.media and getattr(item.media, "document", None):
                       fname = item.file.name or f"tg_{item.id}"
-                      print(f"🚀 Đang tải 6 luồng (1MB/chunk): {fname} ({item.file.size/(1024**3):.2f} GB)...")
+                      tot_mb = item.file.size / (1024 ** 2)
+                      print(f"🚀 Đang tải 6 luồng (1MB/chunk): {fname} ({tot_mb:.1f} MB / {item.file.size/(1024**3):.2f} GB)...")
                       try:
                           await fast_parallel_download(client, item, f"work_dir/{fname}", workers=6)
                       except Exception as e:
-                          print(f"⚠️ Lỗi đa luồng ({e}), dùng chế độ chuẩn...")
-                          await client.download_media(item, file=f"work_dir/{fname}")
+                          print(f"⚠️ Lỗi đa luồng ({e}), chuyển sang chế độ chuẩn...")
+                          fb_start = time.time()
+                          last_fb = [fb_start]
+
+                          def fb_progress(current, total):
+                              now = time.time()
+                              if now - last_fb[0] >= 5 or current == total:
+                                  dl_mb = current / (1024 ** 2)
+                                  t_mb = total / (1024 ** 2) if total else tot_mb
+                                  pct = (current / total * 100) if total else 0
+                                  spd = dl_mb / max(now - fb_start, 0.1)
+                                  print(f"   ⏳ [Chuẩn] {fname}: Đã tải {dl_mb:.1f} MB / {t_mb:.1f} MB ({pct:.1f}%) - {spd:.1f} MB/s")
+                                  last_fb[0] = now
+
+                          await client.download_media(item, file=f"work_dir/{fname}", progress_callback=fb_progress)
+                          print(f"✅ Hoàn tất (Chuẩn): {fname} ({tot_mb:.1f} MB)")
 
               await client.disconnect()
 
@@ -301,7 +317,8 @@ jobs:
                     --transfers=8 \
                     --checkers=16 \
                     --drive-chunk-size=64M \
-                    --progress \
+                    --stats=5s \
+                    --stats-one-line \
                     --drive-acknowledge-abuse || true
                 else
                   echo "❌ Thiếu RCLONE_CONFIG để tải Folder Google Drive!"
@@ -316,11 +333,11 @@ jobs:
                   COOKIE_OPT="--cookies cookies.txt"
                 fi
                 if [ "$HAS_RCLONE" -eq 1 ]; then
-                  rclone backend copyid gdrive: "$TARGET_ID" "./" || echo "⚠️ Rclone lỗi, chuyển sang gdown..."
+                  rclone backend copyid gdrive: "$TARGET_ID" "./" --stats=5s --stats-one-line || echo "⚠️ Rclone lỗi, chuyển sang gdown..."
                 fi
                 if [ -z "$(find . -maxdepth 1 -type f ! -name 'cookies.txt')" ]; then
                   gdown "https://drive.google.com/uc?id=${TARGET_ID}" $COOKIE_OPT || \
-                  aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition -s16 -x16 -j16 "https://drive.google.com/uc?export=download&id=${TARGET_ID}" || true
+                  aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition --summary-interval=5 -s16 -x16 -j16 "https://drive.google.com/uc?export=download&id=${TARGET_ID}" || true
                 fi
                 rm -f cookies.txt
                 cd ..
@@ -331,15 +348,15 @@ jobs:
               echo "📦 Nguồn: Pixeldrain"
               PIXEL_ID=$(echo "$RAW_URL" | grep -oP '(u\/|file\/)\K[a-zA-Z0-9]+')
               cd work_dir
-              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --content-disposition -s16 -x16 -j16 "https://pixeldrain.com/api/file/${PIXEL_ID}" || true
+              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --content-disposition --summary-interval=5 -s16 -x16 -j16 "https://pixeldrain.com/api/file/${PIXEL_ID}" || true
               cd ..
 
             # D. DIRECT LINK
             else
               echo "🌐 Nguồn: Direct Link (aria2c 16 luồng)"
               cd work_dir
-              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition -s16 -x16 -j16 "$RAW_URL" || \
-              wget -c --progress=bar:force:noscroll --content-disposition "$RAW_URL" || true
+              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition --summary-interval=5 -s16 -x16 -j16 "$RAW_URL" || \
+              wget -c --progress=dot:mega --content-disposition "$RAW_URL" || true
               cd ..
             fi
 
@@ -349,7 +366,7 @@ jobs:
               echo "🧩 Phát hiện file chia nhỏ: $(basename "$first_part") -> Đang ghép thành $(basename "$merged_file")..."
               if cat "${merged_file}".[0-9][0-9][0-9] > "$merged_file"; then
                 rm -f "${merged_file}".[0-9][0-9][0-9]
-                echo "✅ Đã ghép hoàn chỉnh: $(basename "$merged_file") và xóa các phần lẻ!"
+                echo "✅ Đã ghép hoàn chỉnh: $(basename "$merged_file") ($(du -sm "$merged_file" | cut -f1) MB) và xóa các phần lẻ!"
               else
                 echo "⚠️ Lỗi khi ghép file $(basename "$merged_file"), giữ nguyên các phần gốc."
               fi
@@ -369,7 +386,7 @@ jobs:
             fi
 
             echo "✅ Đã sẵn sàng $FILE_COUNT file để upload:"
-            find work_dir -type f -exec du -sh {} +
+            find work_dir -type f -exec du -sm {} +
 
             # ------------------------------------------------------------------
             # 2. UPLOAD TO GOOGLE DRIVE
@@ -377,7 +394,7 @@ jobs:
             if [ "${{ inputs.upload_to_gdrive }}" == "true" ]; then
               if [ "$HAS_RCLONE" -ne 1 ]; then
                 echo "- **Google Drive:** Chưa cấu hình RCLONE_CONFIG" >> upload_errors.txt
-              elif rclone copy "work_dir/" "gdrive:Mirror-Cloud" --transfers=8 --drive-chunk-size 64M --progress; then
+              elif rclone copy "work_dir/" "gdrive:Mirror-Cloud" --transfers=8 --drive-chunk-size 64M --stats=5s --stats-one-line; then
                 GDRIVE_FOLDER_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "")
                 GDRIVE_LINK="${GDRIVE_FOLDER_LINK:-Đã tải lên thư mục Mirror-Cloud}"
                 while IFS= read -r -d '' file_path; do
