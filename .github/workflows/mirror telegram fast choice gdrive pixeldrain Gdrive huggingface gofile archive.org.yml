@@ -153,7 +153,7 @@ jobs:
             # ------------------------------------------------------------------
             # 1. DOWNLOAD FILES
             # ------------------------------------------------------------------
-            # A. TELEGRAM (Đa luồng 6 kết nối dùng chung 1 TelegramClient)
+            # A. TELEGRAM (Đa luồng 6 kết nối hỗ trợ cả cùng DC và khác DC)
             if echo "$RAW_URL" | grep -qE "t\.me\/"; then
               echo "📦 Nguồn: Telegram (Chế độ tải đa luồng 6 workers)"
               if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ] || [ -z "${TG_STRING_SESSION:-}" ]; then
@@ -164,6 +164,8 @@ jobs:
           import os, re, sys, time, math, asyncio
           from telethon import TelegramClient
           from telethon.sessions import StringSession
+          from telethon.network import MTProtoSender
+          from telethon.crypto import AuthKey
           from telethon.tl.functions.upload import GetFileRequest
           from telethon.tl.types import InputDocumentFileLocation
 
@@ -205,11 +207,16 @@ jobs:
               start_t = time.time()
               last_log = [start_t]
 
-              # Tạo các kết nối MTProto độc lập từ client duy nhất (không tạo thêm TelegramClient)
+              # Tạo 6 kết nối MTProto độc lập: dùng trực tiếp auth_key nếu cùng DC, hoặc export nếu khác DC
               senders = []
+              dc = await client._get_dc(dc_id)
               for _ in range(workers):
-                  s = await client._create_exported_sender(dc_id) if dc_id != client.session.dc_id else await client._borrow_exported_sender(dc_id)
-                  senders.append(s)
+                  if dc_id == client.session.dc_id:
+                      sender = MTProtoSender(AuthKey(data=client.session.auth_key.key), loggers=client._log)
+                      await sender.connect(client._connection(dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy))
+                  else:
+                      sender = await client._create_exported_sender(dc_id)
+                  senders.append(sender)
 
               async def worker(sender):
                   with open(out_path, "r+b") as f:
