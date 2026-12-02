@@ -278,7 +278,6 @@ jobs:
             # Bật cờ x-archive-queue-derive:0 để Archive.org không quét/mở file nén gây lỗi
             if ia upload "$ITEM_ID" "$FILE_NAME" \
                 --metadata="mediatype:software" \
-                --metadata="collection:opensource_software" \
                 --header="x-archive-queue-derive:0" \
                 --retries=3; then
               echo "IA_LINK=${DOWNLOAD_URL}" >> $GITHUB_ENV
