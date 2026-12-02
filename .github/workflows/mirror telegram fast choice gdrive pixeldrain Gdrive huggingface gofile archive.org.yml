@@ -61,8 +61,8 @@ jobs:
           sudo apt update
           sudo apt install -y python3-pip aria2 wget curl jq p7zip-full
           curl -fsSL https://rclone.org/install.sh | sudo bash
-          pip3 install --no-cache-dir --break-system-packages gdown internetarchive huggingface_hub telethon cryptg FastTelethonhelper || \
-          pip3 install --no-cache-dir gdown internetarchive huggingface_hub telethon cryptg FastTelethonhelper
+          pip3 install --no-cache-dir --break-system-packages gdown internetarchive huggingface_hub telethon cryptg || \
+          pip3 install --no-cache-dir gdown internetarchive huggingface_hub telethon cryptg
           echo "$HOME/.local/bin" >> $GITHUB_PATH
 
       - name: Setup Configurations & Environment
@@ -120,9 +120,9 @@ jobs:
           RAW_URL="${{ github.event.inputs.file_url }}"
           USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 
-          # A. TELEGRAM (Đa luồng song song - FastTelethonhelper + Fallback)
+          # A. TELEGRAM (Đa luồng 6 kết nối qua MTProto GetFileRequest 1MB/chunk)
           if echo "$RAW_URL" | grep -qE "t\.me\/"; then
-            echo "📦 Nguồn: Telegram (Chế độ tải đa luồng tốc độ cao)"
+            echo "📦 Nguồn: Telegram (Chế độ tải đa luồng 6 workers)"
             if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ] || [ -z "${TG_STRING_SESSION:-}" ]; then
               echo "❌ Thiếu TG_API_ID / TG_API_HASH / TG_STRING_SESSION trong GitHub Secrets!"
               echo "- **Telegram:** Thiếu Secrets cấu hình Telegram" >> upload_errors.txt
@@ -130,10 +130,11 @@ jobs:
             fi
 
             python3 -u - "$RAW_URL" << 'EOF'
-          import os, re, sys, time, asyncio
+          import os, re, sys, time, math, asyncio
           from telethon import TelegramClient
           from telethon.sessions import StringSession
-          from FastTelethonhelper import fast_download
+          from telethon.tl.functions.upload import GetFileRequest
+          from telethon.tl.types import InputDocumentFileLocation
 
           url = sys.argv[1].split('?')[0].rstrip('/')
           m = re.search(r't\.me/(?:c/(\d+)|([^/]+))/(\d+)', url)
@@ -144,46 +145,82 @@ jobs:
           chat = int(f"-100{m.group(1)}") if m.group(1) else m.group(2)
           msg_id = int(m.group(3))
 
-          async def download_item(client, item, sem):
-              async with sem:
-                  fname = item.file.name or f"tg_{item.id}"
-                  total_gb = item.file.size / (1024 ** 3)
-                  print(f"🚀 Bắt đầu tải đa luồng: {fname} ({total_gb:.2f} GB)...")
-                  start_t = time.time()
-                  last_log = [start_t]
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          SESSION_STR = os.environ["TG_STRING_SESSION"]
 
-                  def progress_cb(current, total):
-                      now = time.time()
-                      if now - last_log[0] >= 10 or current == total:
-                          pct = (current / total * 100) if total else 0
-                          elapsed = max(now - start_t, 0.1)
-                          speed = (current / (1024 ** 2)) / elapsed
-                          print(f"   ⚡ {fname}: {pct:.1f}% ({current / (1024**2):.0f}/{total / (1024**2):.0f} MB) - {speed:.1f} MB/s")
-                          last_log[0] = now
+          async def fast_parallel_download(item, out_path, workers=6):
+              doc = item.media.document
+              dc_id = doc.dc_id
+              file_size = doc.size
+              fname = os.path.basename(out_path)
+              location = InputDocumentFileLocation(
+                  id=doc.id,
+                  access_hash=doc.access_hash,
+                  file_reference=doc.file_reference,
+                  thumb_size=""
+              )
 
-                  try:
-                      out_path = await fast_download(
-                          client=client,
-                          msg=item,
-                          reply=None,
-                          download_folder="work_dir/",
-                          progress_bar_function=progress_cb
-                      )
-                      elapsed_total = max(time.time() - start_t, 0.1)
-                      avg_speed = (item.file.size / (1024 ** 2)) / elapsed_total
-                      print(f"✅ Hoàn tất: {fname} (Trung bình: {avg_speed:.1f} MB/s)")
-                      return out_path
-                  except Exception as e:
-                      print(f"⚠️ FastTelethon gặp lỗi với {fname} ({e}), chuyển sang chế độ chuẩn...")
-                      await client.download_media(item, file=f"work_dir/{fname}", progress_callback=progress_cb)
-                      print(f"✅ Hoàn tất (Fallback): {fname}")
+              chunk_size = 1024 * 1024  # 1 MB mỗi request
+              total_chunks = math.ceil(file_size / chunk_size)
+              queue = asyncio.Queue()
+              for idx in range(total_chunks):
+                  queue.put_nowait(idx)
+
+              with open(out_path, "wb") as f:
+                  f.truncate(file_size)
+
+              downloaded = [0]
+              start_t = time.time()
+              last_log = [start_t]
+
+              clients = []
+              for _ in range(workers):
+                  c = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
+                  await c.connect()
+                  clients.append(c)
+
+              async def worker(c):
+                  sender = await c._borrow_exported_sender(dc_id) if dc_id != c.session.dc_id else c._sender
+                  with open(out_path, "r+b") as f:
+                      while not queue.empty():
+                          try:
+                              idx = queue.get_nowait()
+                          except asyncio.QueueEmpty:
+                              break
+                          offset = idx * chunk_size
+                          try:
+                              res = await c._call(sender, GetFileRequest(
+                                  location=location,
+                                  offset=offset,
+                                  limit=chunk_size
+                              ))
+                              data = res.bytes
+                              f.seek(offset)
+                              f.write(data)
+                              downloaded[0] += len(data)
+
+                              now = time.time()
+                              if now - last_log[0] >= 8 or downloaded[0] >= file_size:
+                                  pct = downloaded[0] / file_size * 100
+                                  speed = (downloaded[0] / (1024 ** 2)) / max(now - start_t, 0.1)
+                                  print(f"   ⚡ {fname}: {pct:.1f}% ({downloaded[0]/(1024**2):.0f}/{file_size/(1024**2):.0f} MB) - {speed:.1f} MB/s")
+                                  last_log[0] = now
+                          except Exception:
+                              await asyncio.sleep(1)
+                              queue.put_nowait(idx)
+                          finally:
+                              queue.task_done()
+
+              await asyncio.gather(*(worker(c) for c in clients))
+              for c in clients:
+                  await c.disconnect()
+
+              avg_speed = (file_size / (1024 ** 2)) / max(time.time() - start_t, 0.1)
+              print(f"✅ Hoàn tất: {fname} (Tốc độ TB: {avg_speed:.1f} MB/s)")
 
           async def main():
-              client = TelegramClient(
-                  StringSession(os.environ["TG_STRING_SESSION"]),
-                  int(os.environ["TG_API_ID"]),
-                  os.environ["TG_API_HASH"]
-              )
+              client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
               await client.start()
               msg = await client.get_messages(chat, ids=msg_id)
               if not msg:
@@ -196,10 +233,16 @@ jobs:
                   targets = [x for x in batch if x and x.grouped_id == msg.grouped_id and x.media]
                   targets.sort(key=lambda x: x.id)
 
-              valid_items = [item for item in targets if item.media and item.file]
-              # Tải song song tối đa 2 file cùng lúc để tránh FloodWait của Telegram
-              sem = asyncio.Semaphore(2)
-              await asyncio.gather(*(download_item(client, item, sem) for item in valid_items))
+              for item in targets:
+                  if item.media and getattr(item.media, "document", None):
+                      fname = item.file.name or f"tg_{item.id}"
+                      print(f"🚀 Đang tải 6 luồng (1MB/chunk): {fname} ({item.file.size/(1024**3):.2f} GB)...")
+                      try:
+                          await fast_parallel_download(item, f"work_dir/{fname}", workers=6)
+                      except Exception as e:
+                          print(f"⚠️ Lỗi đa luồng ({e}), dùng chế độ chuẩn...")
+                          await client.download_media(item, file=f"work_dir/{fname}")
+
               await client.disconnect()
 
           asyncio.run(main())
