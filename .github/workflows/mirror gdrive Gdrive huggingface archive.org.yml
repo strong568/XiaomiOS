@@ -136,7 +136,6 @@ jobs:
               ia upload "$ITEM_ID" "$file_path" \
                 --remote-name="$relative_name" \
                 --metadata="mediatype:software" \
-                --metadata="collection:opensource_software" \
                 --header="x-archive-queue-derive:0" \
                 --retries=3
             fi
