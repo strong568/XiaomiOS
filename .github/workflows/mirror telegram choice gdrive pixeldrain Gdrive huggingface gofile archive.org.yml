@@ -1,4 +1,4 @@
-name: Telegram Mirror-Cloud Choice (Multi-Host Gdrive, Pixeldrain, Gofile, HuggingFace & archive.org)
+name: Mirror Telegram Mirror-Cloud Choice (Multi-Host Gdrive, Pixeldrain, Gofile, HuggingFace & archive.org)
 
 on:
   workflow_dispatch:
