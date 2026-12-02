@@ -9,7 +9,7 @@ on:
         default: "https://t.me/freesatcourse"
 
       target_folder_name:
-        description: "Tên thư mục lưu trên Google Drive / HuggingFace"
+        description: "Tên thư mục chung lưu trên Google Drive / HuggingFace / Gofile / Pixeldrain"
         required: true
         default: "FreeDSATCourse"
 
@@ -29,12 +29,12 @@ on:
         default: "0"
 
       upload_to_gdrive:
-        description: "Tải lên Google Drive"
+        description: "Tải lên Google Drive (1 thư mục chung)"
         type: boolean
         default: true
 
       upload_to_pd:
-        description: "Tải lên Pixeldrain (không nên bật với 394 file lẻ vì dễ dính rate-limit)"
+        description: "Tải lên Pixeldrain (gom vào 1 Pixeldrain List chung)"
         type: boolean
         default: false
 
@@ -44,7 +44,7 @@ on:
         default: true
 
       upload_to_hf:
-        description: "Tải lên Hugging Face"
+        description: "Tải lên Hugging Face (1 thư mục chung)"
         type: boolean
         default: true
 
@@ -114,6 +114,7 @@ jobs:
           echo "HF_REPO_NAME=Strong568/Mirror-Cloud" >> $GITHUB_ENV
           > gdrive_links.txt
           > pd_links.txt
+          > pd_ids.txt
           > gofile_links.txt
           > hf_links.txt
           > ia_links.txt
@@ -153,8 +154,12 @@ jobs:
                   -d "{\"parentFolderId\":\"${ROOT_FOLDER}\",\"folderName\":\"${FOLDER_NAME}\"}" \
                   "https://api.gofile.io/contents/createFolder")
                 ACTIVE_GOFILE_FOLDER=$(echo "$NEW_FOLDER" | jq -r '.data.id // empty')
-                GOFILE_FOLDER_CODE=$(echo "$NEW_FOLDER" | jq -r '.data.code // empty')
-                [ -n "$GOFILE_FOLDER_CODE" ] && echo "GOFILE_MASTER_LINK=https://gofile.io/d/${GOFILE_FOLDER_CODE}" >> $GITHUB_ENV
+                GOFILE_FOLDER_CODE=$(echo "$NEW_FOLDER" | jq -r '.data.code // .data.folderCode // empty')
+                if [ -n "$GOFILE_FOLDER_CODE" ]; then
+                  echo "GOFILE_MASTER_LINK=https://gofile.io/d/${GOFILE_FOLDER_CODE}" >> $GITHUB_ENV
+                elif [ -n "$ACTIVE_GOFILE_FOLDER" ]; then
+                  echo "GOFILE_MASTER_LINK=https://gofile.io/d/${ACTIVE_GOFILE_FOLDER}" >> $GITHUB_ENV
+                fi
               fi
             fi
           fi
@@ -166,7 +171,7 @@ jobs:
           BATCH_NUM="$1"
           echo "🚀 [Đợt $BATCH_NUM] Bắt đầu upload $(find work_dir -type f | wc -l) file..."
 
-          # 1. Google Drive
+          # 1. Google Drive (gom vào 1 thư mục chung)
           if [ "${{ inputs.upload_to_gdrive }}" == "true" ]; then
             if [ "$HAS_RCLONE" -eq 1 ]; then
               if rclone copy "work_dir/" "gdrive:Mirror-Cloud/${FOLDER_NAME}" --transfers=8 --drive-chunk-size 64M --stats=10s --stats-one-line; then
@@ -180,7 +185,7 @@ jobs:
             fi
           fi
 
-          # 2. Hugging Face (gom theo thư mục con trong repo)
+          # 2. Hugging Face (gom vào 1 thư mục con chung trong repo)
           if [ "${{ inputs.upload_to_hf }}" == "true" ]; then
             if [ -n "${HF_TOKEN:-}" ]; then
               if python3 -c '
@@ -201,7 +206,7 @@ jobs:
             fi
           fi
 
-          # 3. Gofile
+          # 3. Gofile (đẩy toàn bộ vào 1 folderId chung)
           if [ "${{ inputs.upload_to_gofile }}" == "true" ]; then
             SERVER=$(curl -s https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
             [ -z "$SERVER" ] && SERVER="store1"
@@ -223,7 +228,7 @@ jobs:
             done < <(find work_dir -type f -print0)
           fi
 
-          # 4. Pixeldrain
+          # 4. Pixeldrain (lưu toàn bộ pd_id để cuối workflow gộp thành 1 List chung)
           if [ "${{ inputs.upload_to_pd }}" == "true" ] && [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
             while IFS= read -r -d '' file_path; do
               fname=$(basename "$file_path")
@@ -231,6 +236,7 @@ jobs:
               resp=$(curl -s --connect-timeout 30 --max-time 1800 -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$file_path" "https://pixeldrain.com/api/file/${enc}" || echo "{}")
               pd_id=$(echo "$resp" | jq -r '.id // empty' 2>/dev/null || echo "")
               if [ -n "$pd_id" ]; then
+                echo "$pd_id" >> pd_ids.txt
                 echo "- **${fname}**: [https://pixeldrain.com/u/${pd_id}](https://pixeldrain.com/u/${pd_id})" >> pd_links.txt
               else
                 echo "- **Pixeldrain (${fname}):** Upload thất bại" >> upload_errors.txt
@@ -238,7 +244,7 @@ jobs:
             done < <(find work_dir -type f -print0)
           fi
 
-          # 5. Archive.org
+          # 5. Archive.org (gom vào 1 Item ID chung)
           if [ "${{ inputs.upload_to_ia }}" == "true" ] && [ -f ~/.config/ia.ini ]; then
             while IFS= read -r -d '' file_path; do
               fname=$(basename "$file_path")
@@ -292,7 +298,6 @@ jobs:
               in_batch = 0
               batch_num = 1
 
-              # Lọc chính xác tab "File" (Document) giống như trong ứng dụng Telegram
               async for msg in client.iter_messages(entity, filter=InputMessagesFilterDocument):
                   if not msg.file:
                       continue
@@ -302,7 +307,6 @@ jobs:
                       continue
 
                   orig_name = msg.file.name or f"file_{msg.id}"
-                  # Tránh ghi đè nếu 2 tin nhắn có cùng tên file
                   safe_name = orig_name
                   if safe_name in seen_names:
                       base, ext = os.path.splitext(orig_name)
@@ -316,7 +320,6 @@ jobs:
                   downloaded_total += 1
                   in_batch += 1
 
-                  # Đủ 1 lô -> upload ngay và dọn work_dir
                   if in_batch >= batch_size:
                       run_upload(batch_num)
                       shutil.rmtree("work_dir", ignore_errors=True)
@@ -327,7 +330,6 @@ jobs:
                   if max_files > 0 and downloaded_total >= max_files:
                       break
 
-              # Upload nốt các file lẻ của đợt cuối cùng
               if in_batch > 0:
                   run_upload(batch_num)
                   shutil.rmtree("work_dir", ignore_errors=True)
@@ -340,24 +342,40 @@ jobs:
 
       - name: Workflow Summary
         if: always()
+        env:
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
         run: |
           rm -rf work_dir
+
+          # Gom toàn bộ file đã upload lên Pixeldrain thành 1 List duy nhất
+          PD_MASTER_LINK=""
+          if [ -s pd_ids.txt ] && [ -n "${PIXELDRAIN_API_KEY:-}" ]; then
+            FILES_JSON=$(jq -R -s 'split("\n") | map(select(length > 0) | {id: .})' pd_ids.txt)
+            LIST_RESP=$(curl -s -u ":${PIXELDRAIN_API_KEY}" -X POST \
+              -H "Content-Type: application/json" \
+              -d "{\"title\":\"${{ github.event.inputs.target_folder_name }}\",\"files\":${FILES_JSON}}" \
+              "https://pixeldrain.com/api/list" || echo "{}")
+            LIST_ID=$(echo "$LIST_RESP" | jq -r '.id // empty' 2>/dev/null || echo "")
+            [ -n "$LIST_ID" ] && PD_MASTER_LINK="https://pixeldrain.com/l/${LIST_ID}"
+          fi
+
           {
             echo "### ✅ Mirror Channel/Group Completed"
             echo ""
             echo "- **Nguồn Telegram:** [${{ github.event.inputs.channel_url }}](${{ github.event.inputs.channel_url }})"
             echo "- **Thư mục lưu trữ:** \`${{ github.event.inputs.target_folder_name }}\`"
-            [ -n "${GDRIVE_MASTER_LINK:-}" ] && echo "- **Google Drive Folder:** [Mở thư mục](${GDRIVE_MASTER_LINK})"
+            [ -n "${GDRIVE_MASTER_LINK:-}" ] && echo "- **Google Drive Folder:** [Mở thư mục chung](${GDRIVE_MASTER_LINK})"
             [ -n "${HF_MASTER_LINK:-}" ] && echo "- **Hugging Face Folder:** [Duyệt toàn bộ file](${HF_MASTER_LINK})"
             [ -n "${GOFILE_MASTER_LINK:-}" ] && echo "- **Gofile Folder:** [Mở thư mục chung](${GOFILE_MASTER_LINK})"
-            [ -n "${IA_MASTER_LINK:-}" ] && echo "- **Archive.org Item:** [Trang lưu trữ](${IA_MASTER_LINK})"
+            [ -n "${PD_MASTER_LINK:-}" ] && echo "- **Pixeldrain List:** [Mở danh sách chung](${PD_MASTER_LINK})"
+            [ -n "${IA_MASTER_LINK:-}" ] && echo "- **Archive.org Item:** [Trang lưu trữ chung](${IA_MASTER_LINK})"
 
             if [ -s gofile_links.txt ] && [ -z "${GOFILE_MASTER_LINK:-}" ]; then
-              echo "- **Gofile Links:**"
+              echo "- **Gofile Links (chưa cấu hình GOFILE_TOKEN nên tạo link lẻ):**"
               sed 's/^/  /' gofile_links.txt
             fi
 
-            if [ -s pd_links.txt ]; then
+            if [ -s pd_links.txt ] && [ -z "${PD_MASTER_LINK:-}" ]; then
               echo "- **Pixeldrain Links:**"
               sed 's/^/  /' pd_links.txt
             fi
