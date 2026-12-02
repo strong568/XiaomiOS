@@ -306,7 +306,6 @@ jobs:
             if ia upload "$ITEM_ID" "$file_path" \
               --remote-name="$relative_name" \
               --metadata="mediatype:software" \
-              --metadata="collection:opensource_software" \
               --header="x-archive-queue-derive:0" \
               --retries=3; then
               ENCODED_REL=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$relative_name")
