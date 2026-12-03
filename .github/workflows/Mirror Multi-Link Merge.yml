@@ -1,0 +1,578 @@
+name: Mirror Multi-Link Merge Mirror-Cloud Choice (Multi-Host Gdrive, Pixeldrain, Gofile, HuggingFace & archive.org)
+
+on:
+  workflow_dispatch:
+    inputs:
+      file_url:
+        description: "Nhiều link cách nhau bởi dấu cách hoặc dấu phẩy (VD: link1 link2 link3)"
+        required: true
+
+      upload_to_gdrive:
+        description: "Tải lên Google Drive"
+        type: boolean
+        default: true
+
+      upload_to_pd:
+        description: "Tải lên Pixeldrain"
+        type: boolean
+        default: true
+
+      upload_to_gofile:
+        description: "Tải lên Gofile"
+        type: boolean
+        default: true
+
+      upload_to_hf:
+        description: "Tải lên Hugging Face"
+        type: boolean
+        default: true
+
+      upload_to_ia:
+        description: "Tải lên Archive.org"
+        type: boolean
+        default: false
+
+      ia_item_id:
+        description: "Archive.org Item ID (nếu chọn upload Archive)"
+        required: false
+        default: "mirror-cloud"
+
+# Ngăn 2 workflow dùng chung TG_STRING_SESSION trên 2 IP khác nhau cùng lúc
+concurrency:
+  group: mirror-telegram-session
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Free disk space on runner
+        run: |
+          echo "🧹 Dọn dẹp runner để giải phóng ~30GB dung lượng trống..."
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y python3-pip aria2 wget curl jq
+          curl -fsSL https://rclone.org/install.sh | sudo bash
+          pip3 install --no-cache-dir --break-system-packages gdown internetarchive huggingface_hub telethon cryptg || \
+          pip3 install --no-cache-dir gdown internetarchive huggingface_hub telethon cryptg
+          echo "$HOME/.local/bin" >> $GITHUB_PATH
+
+      - name: Setup Configurations & Environment
+        env:
+          RCLONE_CONFIG_DATA: ${{ secrets.RCLONE_CONFIG }}
+          IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+          IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
+          INPUT_IA_ID: ${{ github.event.inputs.ia_item_id }}
+        run: |
+          if [ "${{ inputs.upload_to_gdrive }}" != "true" ] && \
+             [ "${{ inputs.upload_to_pd }}" != "true" ] && \
+             [ "${{ inputs.upload_to_gofile }}" != "true" ] && \
+             [ "${{ inputs.upload_to_hf }}" != "true" ] && \
+             [ "${{ inputs.upload_to_ia }}" != "true" ]; then
+            echo "❌ Bạn chưa chọn bất kỳ host upload nào!"
+            exit 1
+          fi
+
+          > final_report.md
+
+          if [ -n "${RCLONE_CONFIG_DATA:-}" ]; then
+            mkdir -p ~/.config/rclone
+            echo "$RCLONE_CONFIG_DATA" > ~/.config/rclone/rclone.conf
+            echo "HAS_RCLONE=1" >> $GITHUB_ENV
+          else
+            echo "HAS_RCLONE=0" >> $GITHUB_ENV
+          fi
+
+          if [ -n "${IA_ACCESS_KEY:-}" ] && [ -n "${IA_SECRET_KEY:-}" ]; then
+            mkdir -p ~/.config
+            printf "[s3]\naccess = %s\nsecret = %s\n" "${IA_ACCESS_KEY}" "${IA_SECRET_KEY}" > ~/.config/ia.ini
+          fi
+
+          if [ -z "$INPUT_IA_ID" ] || [ "$INPUT_IA_ID" == "mirror-cloud" ]; then
+            echo "BASE_ITEM_ID=mirror-cloud-$(date +%Y%m%d%H%M%S)" >> $GITHUB_ENV
+          else
+            echo "BASE_ITEM_ID=$INPUT_IA_ID" >> $GITHUB_ENV
+          fi
+
+          echo "HF_REPO_NAME=Strong568/Mirror-Cloud" >> $GITHUB_ENV
+
+      - name: Process Links (Fast Download, Auto-Merge & Multi-Host Upload)
+        env:
+          RAW_INPUT_URLS: ${{ github.event.inputs.file_url }}
+          GDRIVE_COOKIES: ${{ secrets.GDRIVE_COOKIES }}
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_STRING_SESSION: ${{ secrets.TG_STRING_SESSION }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER_ID: ${{ secrets.GOFILE_FOLDER_ID }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+          # Tách danh sách link theo dấu cách, dấu phẩy hoặc xuống dòng
+          URLS=$(echo "$RAW_INPUT_URLS" | tr ',;' '\n' | tr -s '[:space:]' '\n' | grep -E '^https?://' || true)
+          TOTAL_URLS=$(echo "$URLS" | grep -c '^https\?://' || echo 0)
+
+          if [ "$TOTAL_URLS" -eq 0 ]; then
+            echo "❌ Không tìm thấy link hợp lệ nào!"
+            exit 1
+          fi
+
+          rm -rf work_dir
+          mkdir -p work_dir
+          > gdrive_links.txt
+          > pd_links.txt
+          > gofile_links.txt
+          > hf_links.txt
+          > ia_links.txt
+          > upload_errors.txt
+          GDRIVE_LINK=""
+          HF_REPO=""
+          IA_LINK=""
+          ITEM_ID="${BASE_ITEM_ID}"
+
+          echo "📋 Tìm thấy $TOTAL_URLS link. Bắt đầu tải toàn bộ vào work_dir..."
+          INDEX=0
+
+          # ------------------------------------------------------------------
+          # 1. DOWNLOAD ALL FILES INTO work_dir
+          # ------------------------------------------------------------------
+          for RAW_URL in $URLS; do
+            INDEX=$((INDEX + 1))
+            echo ""
+            echo "=================================================================="
+            echo "🔄 [$INDEX/$TOTAL_URLS] ĐANG TẢI: $RAW_URL"
+            echo "=================================================================="
+
+            # A. TELEGRAM (Đa luồng 6 kết nối + hiện số MB đã tải ở cả 2 chế độ)
+            if echo "$RAW_URL" | grep -qE "t\.me\/"; then
+              echo "📦 Nguồn: Telegram (Chế độ tải đa luồng 6 workers)"
+              if [ -z "${TG_API_ID:-}" ] || [ -z "${TG_API_HASH:-}" ] || [ -z "${TG_STRING_SESSION:-}" ]; then
+                echo "❌ Thiếu TG_API_ID / TG_API_HASH / TG_STRING_SESSION trong GitHub Secrets!"
+                echo "- **Telegram:** Thiếu Secrets cấu hình Telegram" >> upload_errors.txt
+              else
+                python3 -u - "$RAW_URL" << 'EOF' || true
+          import os, re, sys, time, math, asyncio
+          from telethon import TelegramClient
+          from telethon.sessions import StringSession
+          from telethon.network import MTProtoSender
+          from telethon.crypto import AuthKey
+          from telethon.tl.functions.upload import GetFileRequest
+          from telethon.tl.types import InputDocumentFileLocation
+
+          url = sys.argv[1].split('?')[0].rstrip('/')
+          m = re.search(r't\.me/(?:c/(\d+)|([^/]+))/(\d+)', url)
+          if not m:
+              print("❌ Link Telegram không hợp lệ!")
+              sys.exit(1)
+
+          chat = int(f"-100{m.group(1)}") if m.group(1) else m.group(2)
+          msg_id = int(m.group(3))
+
+          API_ID = int(os.environ["TG_API_ID"])
+          API_HASH = os.environ["TG_API_HASH"]
+          SESSION_STR = os.environ["TG_STRING_SESSION"]
+
+          async def fast_parallel_download(client, item, out_path, workers=6):
+              doc = item.media.document
+              dc_id = doc.dc_id
+              file_size = doc.size
+              fname = os.path.basename(out_path)
+              location = InputDocumentFileLocation(
+                  id=doc.id,
+                  access_hash=doc.access_hash,
+                  file_reference=doc.file_reference,
+                  thumb_size=""
+              )
+
+              chunk_size = 1024 * 1024  # 1 MB mỗi request
+              total_chunks = math.ceil(file_size / chunk_size)
+              queue = asyncio.Queue()
+              for idx in range(total_chunks):
+                  queue.put_nowait(idx)
+
+              with open(out_path, "wb") as f:
+                  f.truncate(file_size)
+
+              downloaded = [0]
+              start_t = time.time()
+              last_log = [start_t]
+
+              senders = []
+              dc = await client._get_dc(dc_id)
+              for _ in range(workers):
+                  if dc_id == client.session.dc_id:
+                      sender = MTProtoSender(AuthKey(data=client.session.auth_key.key), loggers=client._log)
+                      await sender.connect(client._connection(dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy))
+                  else:
+                      sender = await client._create_exported_sender(dc_id)
+                  senders.append(sender)
+
+              async def worker(sender):
+                  with open(out_path, "r+b") as f:
+                      while not queue.empty():
+                          try:
+                              idx = queue.get_nowait()
+                          except asyncio.QueueEmpty:
+                              break
+                          offset = idx * chunk_size
+                          try:
+                              res = await client._call(sender, GetFileRequest(
+                                  location=location,
+                                  offset=offset,
+                                  limit=chunk_size
+                              ))
+                              data = res.bytes
+                              f.seek(offset)
+                              f.write(data)
+                              downloaded[0] += len(data)
+
+                              now = time.time()
+                              if now - last_log[0] >= 5 or downloaded[0] >= file_size:
+                                  dl_mb = downloaded[0] / (1024 ** 2)
+                                  tot_mb = file_size / (1024 ** 2)
+                                  pct = downloaded[0] / file_size * 100
+                                  speed = dl_mb / max(now - start_t, 0.1)
+                                  print(f"   ⚡ {fname}: Đã tải {dl_mb:.1f} MB / {tot_mb:.1f} MB ({pct:.1f}%) - {speed:.1f} MB/s")
+                                  last_log[0] = now
+                          except Exception:
+                              await asyncio.sleep(1)
+                              queue.put_nowait(idx)
+                          finally:
+                              queue.task_done()
+
+              await asyncio.gather(*(worker(s) for s in senders))
+              for s in senders:
+                  try:
+                      await s.disconnect()
+                  except Exception:
+                      pass
+
+              avg_speed = (file_size / (1024 ** 2)) / max(time.time() - start_t, 0.1)
+              print(f"✅ Hoàn tất: {fname} ({file_size/(1024**2):.1f} MB - Tốc độ TB: {avg_speed:.1f} MB/s)")
+
+          async def main():
+              client = TelegramClient(StringSession(SESSION_STR), API_ID, API_HASH)
+              await client.start()
+              msg = await client.get_messages(chat, ids=msg_id)
+              if not msg:
+                  print("❌ Không tìm thấy tin nhắn (kiểm tra lại link hoặc quyền truy cập kênh).")
+                  sys.exit(1)
+
+              targets = [msg]
+              if msg.grouped_id:
+                  batch = await client.get_messages(chat, ids=list(range(msg_id - 5, msg_id + 10)))
+                  targets = [x for x in batch if x and x.grouped_id == msg.grouped_id and x.media]
+                  targets.sort(key=lambda x: x.id)
+
+              for item in targets:
+                  if item.media and getattr(item.media, "document", None):
+                      fname = item.file.name or f"tg_{item.id}"
+                      tot_mb = item.file.size / (1024 ** 2)
+                      print(f"🚀 Đang tải 6 luồng (1MB/chunk): {fname} ({tot_mb:.1f} MB / {item.file.size/(1024**3):.2f} GB)...")
+                      try:
+                          await fast_parallel_download(client, item, f"work_dir/{fname}", workers=6)
+                      except Exception as e:
+                          print(f"⚠️ Lỗi đa luồng ({e}), chuyển sang chế độ chuẩn...")
+                          fb_start = time.time()
+                          last_fb = [fb_start]
+
+                          def fb_progress(current, total):
+                              now = time.time()
+                              if now - last_fb[0] >= 5 or current == total:
+                                  dl_mb = current / (1024 ** 2)
+                                  t_mb = total / (1024 ** 2) if total else tot_mb
+                                  pct = (current / total * 100) if total else 0
+                                  spd = dl_mb / max(now - fb_start, 0.1)
+                                  print(f"   ⏳ [Chuẩn] {fname}: Đã tải {dl_mb:.1f} MB / {t_mb:.1f} MB ({pct:.1f}%) - {spd:.1f} MB/s")
+                                  last_fb[0] = now
+
+                          await client.download_media(item, file=f"work_dir/{fname}", progress_callback=fb_progress)
+                          print(f"✅ Hoàn tất (Chuẩn): {fname} ({tot_mb:.1f} MB)")
+
+              await client.disconnect()
+
+          asyncio.run(main())
+          EOF
+              fi
+
+            # B. GOOGLE DRIVE
+            elif echo "$RAW_URL" | grep -qE "drive\.google\.com|drive\.usercontent\.google\.com"; then
+              CLEAN_URL=$(echo "$RAW_URL" | sed 's/\/mobile//g' | cut -d'?' -f1)
+              if echo "$RAW_URL" | grep -qE "folders\/|folder"; then
+                TARGET_ID=$(echo "$CLEAN_URL" | grep -oP 'folders\/\K[a-zA-Z0-9_-]+' || echo "$RAW_URL" | grep -oP 'id=\K[a-zA-Z0-9_-]+' | head -n 1)
+                echo "📦 Nguồn: Google Drive Folder (ID: $TARGET_ID)"
+                if [ "$HAS_RCLONE" -eq 1 ]; then
+                  rclone copy "gdrive:" "work_dir/" \
+                    --drive-root-folder-id="$TARGET_ID" \
+                    --transfers=8 \
+                    --checkers=16 \
+                    --drive-chunk-size=64M \
+                    --stats=5s \
+                    --stats-one-line \
+                    --drive-acknowledge-abuse || true
+                else
+                  echo "❌ Thiếu RCLONE_CONFIG để tải Folder Google Drive!"
+                fi
+              else
+                TARGET_ID=$(echo "$CLEAN_URL" | grep -oP '\/d\/\K[a-zA-Z0-9_-]+' || echo "$RAW_URL" | grep -oP 'id=\K[a-zA-Z0-9_-]+' | head -n 1)
+                echo "📦 Nguồn: Google Drive Single File (ID: $TARGET_ID)"
+                cd work_dir
+                COOKIE_OPT=""
+                if [ -n "${GDRIVE_COOKIES:-}" ]; then
+                  echo "$GDRIVE_COOKIES" > cookies.txt
+                  COOKIE_OPT="--cookies cookies.txt"
+                fi
+                if [ "$HAS_RCLONE" -eq 1 ]; then
+                  rclone backend copyid gdrive: "$TARGET_ID" "./" --stats=5s --stats-one-line || echo "⚠️ Rclone lỗi, chuyển sang gdown..."
+                fi
+                gdown "https://drive.google.com/uc?id=${TARGET_ID}" $COOKIE_OPT || \
+                aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition --summary-interval=5 -s16 -x16 -j16 "https://drive.google.com/uc?export=download&id=${TARGET_ID}" || true
+                rm -f cookies.txt
+                cd ..
+              fi
+
+            # C. PIXELDRAIN
+            elif echo "$RAW_URL" | grep -q "pixeldrain.com"; then
+              echo "📦 Nguồn: Pixeldrain"
+              PIXEL_ID=$(echo "$RAW_URL" | grep -oP '(u\/|file\/)\K[a-zA-Z0-9]+')
+              cd work_dir
+              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --content-disposition --summary-interval=5 -s16 -x16 -j16 "https://pixeldrain.com/api/file/${PIXEL_ID}" || true
+              cd ..
+
+            # D. DIRECT LINK
+            else
+              echo "🌐 Nguồn: Direct Link (aria2c 16 luồng)"
+              cd work_dir
+              aria2c --header="User-Agent: $USER_AGENT" --check-certificate=false --allow-overwrite=true --content-disposition --summary-interval=5 -s16 -x16 -j16 "$RAW_URL" || \
+              wget -c --progress=dot:mega --content-disposition "$RAW_URL" || true
+              cd ..
+            fi
+          done
+
+          # ------------------------------------------------------------------
+          # 2. MERGE SPLIT FILES (.001/.002... VÀ .zip00/.zip01...)
+          # ------------------------------------------------------------------
+          # Ghép dạng *.001, *.002, *.003...
+          while IFS= read -r -d '' first_part; do
+            merged_file="${first_part%.001}"
+            echo "🧩 Phát hiện file chia nhỏ: $(basename "$first_part") -> Đang ghép thành $(basename "$merged_file")..."
+            if cat "${merged_file}".[0-9][0-9][0-9] > "$merged_file"; then
+              rm -f "${merged_file}".[0-9][0-9][0-9]
+              echo "✅ Đã ghép hoàn chỉnh: $(basename "$merged_file") ($(du -sm "$merged_file" | cut -f1) MB) và xóa các phần lẻ!"
+            else
+              echo "⚠️ Lỗi khi ghép file $(basename "$merged_file"), giữ nguyên các phần gốc."
+            fi
+          done < <(find work_dir -type f -name "*.001" -print0)
+
+          # Ghép dạng *.zip00, *.zip01, *.zip02...
+          while IFS= read -r -d '' first_part; do
+            merged_file="${first_part%00}"
+            echo "🧩 Phát hiện file chia nhỏ: $(basename "$first_part") -> Đang ghép thành $(basename "$merged_file")..."
+            if cat "${merged_file}"[0-9][0-9] > "$merged_file"; then
+              rm -f "${merged_file}"[0-9][0-9]
+              echo "✅ Đã ghép hoàn chỉnh: $(basename "$merged_file") ($(du -sm "$merged_file" | cut -f1) MB) và xóa các phần lẻ!"
+            else
+              echo "⚠️ Lỗi khi ghép file $(basename "$merged_file"), giữ nguyên các phần gốc."
+            fi
+          done < <(find work_dir -type f -name "*.zip00" -print0)
+
+          FILE_COUNT=$(find work_dir -type f | wc -l)
+          if [ "$FILE_COUNT" -eq 0 ]; then
+            echo "❌ Không tải được file nào!"
+            echo "### ❌ Mirror Failed — Quá trình tải thất bại." >> final_report.md
+            exit 1
+          fi
+
+          echo "✅ Đã sẵn sàng $FILE_COUNT file để upload:"
+          find work_dir -type f -exec du -sm {} +
+
+          # ------------------------------------------------------------------
+          # 3. UPLOAD TO GOOGLE DRIVE
+          # ------------------------------------------------------------------
+          if [ "${{ inputs.upload_to_gdrive }}" == "true" ]; then
+            if [ "$HAS_RCLONE" -ne 1 ]; then
+              echo "- **Google Drive:** Chưa cấu hình RCLONE_CONFIG" >> upload_errors.txt
+            elif rclone copy "work_dir/" "gdrive:Mirror-Cloud" --transfers=8 --drive-chunk-size 64M --stats=5s --stats-one-line; then
+              GDRIVE_FOLDER_LINK=$(rclone link "gdrive:Mirror-Cloud" 2>/dev/null || echo "")
+              GDRIVE_LINK="${GDRIVE_FOLDER_LINK:-Đã tải lên thư mục Mirror-Cloud}"
+              while IFS= read -r -d '' file_path; do
+                relative_name="${file_path#work_dir/}"
+                FILE_LINK=$(rclone link "gdrive:Mirror-Cloud/${relative_name}" 2>/dev/null || echo "")
+                [ -n "$FILE_LINK" ] && echo "- **${relative_name}**: [${FILE_LINK}](${FILE_LINK})" >> gdrive_links.txt
+              done < <(find work_dir -type f -print0)
+            else
+              echo "- **Google Drive:** Lỗi Rclone (kiểm tra lại token)" >> upload_errors.txt
+            fi
+          fi
+
+          # ------------------------------------------------------------------
+          # 4. UPLOAD TO PIXELDRAIN
+          # ------------------------------------------------------------------
+          if [ "${{ inputs.upload_to_pd }}" == "true" ]; then
+            if [ -z "${PIXELDRAIN_API_KEY:-}" ]; then
+              echo "- **Pixeldrain:** Chưa cấu hình PIXELDRAIN_API_KEY" >> upload_errors.txt
+            else
+              MAX_PD_BYTES=6442450944
+              upload_single_pd() {
+                local target_file="$1"
+                local display_name="$2"
+                local base_name=$(basename "$display_name")
+                local encoded_name=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$base_name")
+                local resp=$(curl -s --connect-timeout 30 --max-time 1800 -u ":${PIXELDRAIN_API_KEY}" -X PUT --data-binary @"$target_file" "https://pixeldrain.com/api/file/${encoded_name}" || echo "{}")
+                local pd_id=$(echo "$resp" | jq -r '.id // empty' 2>/dev/null || echo "")
+                local err_msg=$(echo "$resp" | jq -r '.message // .value // empty' 2>/dev/null || echo "")
+                if [ -n "$pd_id" ]; then
+                  local pd_url="https://pixeldrain.com/u/${pd_id}"
+                  echo "✅ Pixeldrain ($display_name): ${pd_url}"
+                  echo "- **${display_name}**: [${pd_url}](${pd_url})" >> pd_links.txt
+                else
+                  echo "- **Pixeldrain ($display_name):** ${err_msg:-Upload thất bại}" >> upload_errors.txt
+                fi
+              }
+
+              while IFS= read -r -d '' file_path; do
+                relative_name="${file_path#work_dir/}"
+                FILE_SIZE=$(stat -c%s "$file_path")
+                if [ "$FILE_SIZE" -gt "$MAX_PD_BYTES" ]; then
+                  echo "✂️ File $relative_name > 6GB, tự động chia thành các phần 4GB để upload Pixeldrain..."
+                  mkdir -p pd_split_tmp
+                  split -b 4G -d -a 3 --additional-suffix="" "$file_path" "pd_split_tmp/$(basename "$file_path")."
+                  for part_file in pd_split_tmp/*; do
+                    part_name="$(dirname "$relative_name")/$(basename "$part_file")"
+                    upload_single_pd "$part_file" "${part_name#./}"
+                  done
+                  rm -rf pd_split_tmp
+                else
+                  upload_single_pd "$file_path" "$relative_name"
+                fi
+              done < <(find work_dir -type f -print0)
+            fi
+          fi
+
+          # ------------------------------------------------------------------
+          # 5. UPLOAD TO GOFILE
+          # ------------------------------------------------------------------
+          if [ "${{ inputs.upload_to_gofile }}" == "true" ]; then
+            SERVER=$(curl -s https://api.gofile.io/servers | jq -r '.data.servers[0].name // empty')
+            [ -z "$SERVER" ] && SERVER="store1"
+            AUTH_HEADER=()
+            [ -n "${GOFILE_TOKEN:-}" ] && AUTH_HEADER=(-H "Authorization: Bearer ${GOFILE_TOKEN}")
+            FOLDER_OPT=()
+            [ -n "${GOFILE_FOLDER_ID:-}" ] && FOLDER_OPT=(-F "folderId=${GOFILE_FOLDER_ID}")
+
+            while IFS= read -r -d '' file_path; do
+              relative_name="${file_path#work_dir/}"
+              RESPONSE=$(curl --progress-bar --connect-timeout 30 --max-time 1800 "${AUTH_HEADER[@]}" -F "file=@${file_path}" "${FOLDER_OPT[@]}" "https://${SERVER}.gofile.io/contents/uploadfile" || echo "{}")
+              echo ""
+              STATUS=$(echo "$RESPONSE" | jq -r '.status // empty' 2>/dev/null || echo "")
+              DOWNLOAD_PAGE=$(echo "$RESPONSE" | jq -r '.data.downloadPage // empty' 2>/dev/null || echo "")
+              if [ "$STATUS" = "ok" ] && [ -n "$DOWNLOAD_PAGE" ]; then
+                echo "✅ Gofile ($relative_name): ${DOWNLOAD_PAGE}"
+                echo "- **${relative_name}**: [${DOWNLOAD_PAGE}](${DOWNLOAD_PAGE})" >> gofile_links.txt
+              else
+                echo "- **Gofile ($relative_name):** Upload thất bại" >> upload_errors.txt
+              fi
+            done < <(find work_dir -type f -print0)
+          fi
+
+          # ------------------------------------------------------------------
+          # 6. UPLOAD TO HUGGING FACE
+          # ------------------------------------------------------------------
+          if [ "${{ inputs.upload_to_hf }}" == "true" ]; then
+            if [ -z "${HF_TOKEN:-}" ]; then
+              echo "- **Hugging Face:** Chưa cấu hình HF_TOKEN" >> upload_errors.txt
+            elif python3 -c '
+          import os
+          from huggingface_hub import HfApi
+          HfApi(token=os.environ["HF_TOKEN"]).upload_folder(
+              folder_path="work_dir",
+              repo_id=os.environ["HF_REPO_NAME"],
+              repo_type="model",
+          )
+          '; then
+              HF_REPO="https://huggingface.co/${HF_REPO_NAME}/tree/main"
+              while IFS= read -r -d '' file_path; do
+                relative_name="${file_path#work_dir/}"
+                ENCODED_REL=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$relative_name")
+                HF_FILE_URL="https://huggingface.co/${HF_REPO_NAME}/resolve/main/${ENCODED_REL}"
+                echo "✅ Hugging Face ($relative_name): ${HF_FILE_URL}"
+                echo "- **${relative_name}**: [${HF_FILE_URL}](${HF_FILE_URL})" >> hf_links.txt
+              done < <(find work_dir -type f -print0)
+            else
+              echo "- **Hugging Face:** Upload thất bại" >> upload_errors.txt
+            fi
+          fi
+
+          # ------------------------------------------------------------------
+          # 7. UPLOAD TO ARCHIVE.ORG
+          # ------------------------------------------------------------------
+          if [ "${{ inputs.upload_to_ia }}" == "true" ]; then
+            if [ ! -f ~/.config/ia.ini ]; then
+              echo "- **Archive.org:** Chưa cấu hình IA_ACCESS_KEY / IA_SECRET_KEY" >> upload_errors.txt
+            else
+              IA_ERR=0
+              while IFS= read -r -d '' file_path; do
+                relative_name="${file_path#work_dir/}"
+                if ia upload "$ITEM_ID" "$file_path" --remote-name="$relative_name" --metadata="mediatype:software" --header="x-archive-queue-derive:0" --retries=3; then
+                  ENCODED_REL=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1]))' "$relative_name")
+                  IA_FILE_URL="https://archive.org/download/${ITEM_ID}/${ENCODED_REL}"
+                  echo "✅ Archive.org ($relative_name): ${IA_FILE_URL}"
+                  echo "- **${relative_name}**: [${IA_FILE_URL}](${IA_FILE_URL})" >> ia_links.txt
+                else
+                  echo "- **Archive.org ($relative_name):** Upload thất bại" >> upload_errors.txt
+                  IA_ERR=1
+                fi
+              done < <(find work_dir -type f -print0)
+              [ "$IA_ERR" -eq 0 ] && IA_LINK="https://archive.org/details/${ITEM_ID}"
+            fi
+          fi
+
+          # Ghi báo cáo tổng hợp
+          {
+            echo "### ✅ Mirror Completed"
+            if [ -n "$GDRIVE_LINK" ]; then
+              echo "- **Google Drive:** [Truy cập thư mục](${GDRIVE_LINK})"
+              [ -s gdrive_links.txt ] && sed 's/^/  /' gdrive_links.txt
+            fi
+            if [ -s pd_links.txt ]; then
+              echo "- **Pixeldrain Links:**"
+              sed 's/^/  /' pd_links.txt
+            fi
+            if [ -s gofile_links.txt ]; then
+              echo "- **Gofile Links:**"
+              sed 's/^/  /' gofile_links.txt
+            fi
+            if [ -n "$HF_REPO" ]; then
+              echo "- **Hugging Face:** [Duyệt Repo](${HF_REPO})"
+              [ -s hf_links.txt ] && sed 's/^/  /' hf_links.txt
+            fi
+            if [ -n "$IA_LINK" ]; then
+              echo "- **Archive.org:** [Trang chi tiết](${IA_LINK})"
+              [ -s ia_links.txt ] && sed 's/^/  /' ia_links.txt
+            fi
+            if [ -s upload_errors.txt ]; then
+              echo "- **⚠️ Lỗi phát sinh:**"
+              sed 's/^/  /' upload_errors.txt
+            fi
+            echo ""
+          } >> final_report.md
+
+      - name: Cleanup & Workflow Summary
+        if: always()
+        run: |
+          rm -rf work_dir
+          if [ -s final_report.md ]; then
+            cat final_report.md >> $GITHUB_STEP_SUMMARY
+          else
+            echo "### ❌ Không có dữ liệu báo cáo." >> $GITHUB_STEP_SUMMARY
+          fi
