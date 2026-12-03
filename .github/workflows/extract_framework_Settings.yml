@@ -1,0 +1,561 @@
+name: Extract Framework Settings ... AnyRom
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'Link tải ROM (Direct link / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge...)'
+        required: true
+      rom_title:
+        description: 'Tên/Mã bản ROM (VD: Munch_kiproject-HOS4-port_OS4.0.2.0.XPKMIXM_encrypt_ki-ker_v2_20261116)'
+        required: false
+        default: 'Custom_ROM'
+      rom_changelog:
+        description: 'Changelog & Note (Dùng \n để xuống dòng)'
+        required: false
+        default: ''
+      include_settings:
+        description: 'Lấy thêm Settings.apk (system_ext/priv-app/Settings/Settings.apk)'
+        type: boolean
+        required: false
+        default: false
+      include_powerkeeper:
+        description: 'Lấy thêm PowerKeeper.apk (system_ext/app hoặc system/app)'
+        type: boolean
+        required: false
+        default: false
+      include_product_overlay:
+        description: 'Lấy thêm product/overlay (product/overlay)'
+        type: boolean
+        required: false
+        default: false
+      include_product_etc:
+        description: 'Lấy thêm product/etc (product/etc)'
+        type: boolean
+        required: false
+        default: false
+      builder_name:
+        description: 'Tên người thực hiện'
+        required: false
+        default: 'Admin'
+
+jobs:
+  Extract-Framework:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Free Disk Space (Fast)
+        run: |
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Timezone & Install Dependencies
+        run: |
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+          export DEBIAN_FRONTEND=noninteractive
+
+          # Tắt man-db và initramfs trigger để tăng tốc apt-get lên gấp 3-4 lần
+          echo "set man-db/auto-update false" | sudo debconf-communicate
+          sudo dpkg-reconfigure -f noninteractive man-db || true
+          sudo ln -sf /bin/true /usr/local/sbin/update-initramfs
+
+          sudo bash setup.sh
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            xmlstarlet aapt zipalign p7zip-full libarchive-tools \
+            erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
+            zstd lz4 brotli file android-sdk-libsparse-utils curl jq
+
+          sudo rm -f /usr/local/sbin/update-initramfs
+          pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libc++.so.1 /usr/lib/x86_64-linux-gnu/libc++.so 2>/dev/null || true
+          sudo ldconfig
+          sudo chmod -R 777 bin/ *.sh
+
+      - name: Create Fast Lpunpack Script
+        run: |
+          cat << 'EOF' > /tmp/fast_lpunpack.py
+          import os, sys, struct
+
+          LP_PARTITION_RESERVED_BYTES = 4096
+          LP_METADATA_GEOMETRY_MAGIC = 0x616c4467
+          LP_METADATA_HEADER_MAGIC = 0x414C5030
+          LP_SECTOR_SIZE = 512
+          TARGET_PARTS = {'system', 'system_a', 'system_ext', 'system_ext_a', 'product', 'product_a', 'vendor', 'vendor_a'}
+
+          def unpack_super(img_path, out_dir):
+              os.makedirs(out_dir, exist_ok=True)
+              with open(img_path, 'rb') as f:
+                  f.seek(LP_PARTITION_RESERVED_BYTES)
+                  geom = f.read(4096)
+                  magic, struct_size, max_meta_size = struct.unpack('<II32xI', geom[:44])
+                  if magic != LP_METADATA_GEOMETRY_MAGIC:
+                      raise RuntimeError(f'Invalid geometry magic: {hex(magic)}')
+
+                  base_meta = LP_PARTITION_RESERVED_BYTES + 4096 * 2
+                  meta_offset = None
+                  for candidate in (base_meta, base_meta + max_meta_size):
+                      f.seek(candidate)
+                      hdr = f.read(256)
+                      if len(hdr) >= 12 and struct.unpack('<I', hdr[:4])[0] == LP_METADATA_HEADER_MAGIC:
+                          meta_offset = candidate
+                          break
+
+                  if meta_offset is None:
+                      raise RuntimeError('Could not find valid LpMetadataHeader magic')
+
+                  h_magic, maj, min_v, h_size = struct.unpack('<IHHI', hdr[:12])
+                  tables_size = struct.unpack('<I', hdr[44:48])[0]
+                  p_off, p_num, p_ent = struct.unpack('<III', hdr[80:92])
+                  e_off, e_num, e_ent = struct.unpack('<III', hdr[92:104])
+
+                  f.seek(meta_offset + h_size)
+                  tables = f.read(tables_size)
+
+                  extents = []
+                  for i in range(e_num):
+                      off = e_off + i * e_ent
+                      num_sec, target_type, target_data, target_src = struct.unpack('<QIQI', tables[off:off+24])
+                      extents.append((num_sec, target_type, target_data))
+
+                  for i in range(p_num):
+                      off = p_off + i * p_ent
+                      raw_name = tables[off:off+36]
+                      name = raw_name.split(b'\x00', 1)[0].decode('utf-8', errors='ignore')
+                      attrs, first_ext, num_ext, group_idx = struct.unpack('<IIII', tables[off+36:off+52])
+                      if not name or num_ext == 0 or name not in TARGET_PARTS:
+                          continue
+                      out_file = os.path.join(out_dir, f'{name}.img')
+                      print(f'[LPUNPACK] Extracting {name}.img ({num_ext} extents)...')
+                      with open(out_file, 'wb') as out_f:
+                          for e_idx in range(first_ext, first_ext + num_ext):
+                              num_sec, target_type, target_data = extents[e_idx]
+                              size_bytes = num_sec * LP_SECTOR_SIZE
+                              if target_type == 0:
+                                  f.seek(target_data * LP_SECTOR_SIZE)
+                                  rem = size_bytes
+                                  while rem > 0:
+                                      chunk = f.read(min(rem, 16 * 1024 * 1024))
+                                      if not chunk:
+                                          break
+                                      out_f.write(chunk)
+                                      rem -= len(chunk)
+                              else:
+                                  out_f.seek(size_bytes - 1, 1)
+                                  out_f.write(b'\x00')
+
+          if __name__ == '__main__':
+              unpack_super(sys.argv[1], sys.argv[2])
+          EOF
+          python3 -c "import textwrap, pathlib; p = pathlib.Path('/tmp/fast_lpunpack.py'); p.write_text(textwrap.dedent(p.read_text()))"
+
+      - name: Download & Unpack Partitions
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          sudo env INPUT_URL="$INPUT_URL" RCLONE_CONF="$RCLONE_CONF" GH_ENV="$GITHUB_ENV" bash << 'EOF'
+          set -e
+          work_dir=$(pwd)
+          export PATH="/usr/local/bin:$HOME/.local/bin:$work_dir/bin/$(uname)/$(uname -m)/:$PATH"
+          export LD_LIBRARY_PATH="$work_dir/bin/$(uname)/$(uname -m)/lib:$work_dir/bin/$(uname)/$(uname -m)/:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
+          source "$work_dir/functions.sh"
+
+          extract_from_zip() {
+            local zip_file="$1"
+            local target_pattern="$2"
+            local out_dir="$3"
+            echo "[INFO] Extracting $target_pattern using bsdtar/unzip..."
+            if command -v bsdtar >/dev/null 2>&1; then
+              bsdtar -xvf "$zip_file" -C "$out_dir" --include="*${target_pattern}" || unzip -o -j "$zip_file" "*${target_pattern}" -d "$out_dir" || 7z e -y "$zip_file" "${target_pattern}" -r -o"$out_dir"
+            else
+              unzip -o -j "$zip_file" "*${target_pattern}" -d "$out_dir" || 7z e -y "$zip_file" "${target_pattern}" -r -o"$out_dir"
+            fi
+            find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir/" \; 2>/dev/null || true
+          }
+
+          process_super_image() {
+            local img_file="$1"
+            local out_dir="$2"
+
+            local magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
+            if [[ "$magic_hex" == "28b52ffd" ]]; then
+              mv "$img_file" "${img_file}.zst"
+              zstd -d --rm "${img_file}.zst" -o "$img_file"
+            elif [[ "$magic_hex" == "04224d18" ]]; then
+              mv "$img_file" "${img_file}.lz4"
+              lz4 -d --rm "${img_file}.lz4" "$img_file"
+            elif [[ "$magic_hex" == "1f8b"* ]]; then
+              mv "$img_file" "${img_file}.gz"
+              gzip -d "$img_file.gz"
+            fi
+
+            magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
+            if [[ "$magic_hex" == "3aff26ed" ]] || file "$img_file" | grep -q "Android sparse image"; then
+              echo "[INFO] Converting sparse super.img to raw..."
+              /usr/bin/simg2img "$img_file" "${img_file}.raw"
+              rm -f "$img_file"
+              mv -f "${img_file}.raw" "$img_file"
+            fi
+
+            local lp_offset=$(python3 -c 'import sys; data=open(sys.argv[1],"rb").read(16777216); offsets=[data.find(s) for s in (b"gDla",b"alDg") if data.find(s)!=-1]; print(min(offsets) if offsets else -1)' "$img_file")
+            if [ "$lp_offset" -gt 4096 ]; then
+              local skip_bytes=$((lp_offset - 4096))
+              dd if="$img_file" of="${img_file}.fixed" bs=4096 skip=$((skip_bytes / 4096)) status=none
+              rm -f "$img_file"
+              mv -f "${img_file}.fixed" "$img_file"
+            elif [ "$lp_offset" -eq -1 ]; then
+              mv -f "$img_file" "$out_dir/system.img"
+              return 0
+            fi
+
+            if [ -x "$work_dir/bin/Linux/x86_64/lpunpack" ] && "$work_dir/bin/Linux/x86_64/lpunpack" "$img_file" "$out_dir" 2>/dev/null; then
+              echo "[INFO] Unpacked with native lpunpack."
+            else
+              echo "[INFO] Native lpunpack rejected checksum, unpacking with fast_lpunpack.py..."
+              python3 /tmp/fast_lpunpack.py "$img_file" "$out_dir"
+            fi
+
+            rm -f "$img_file"
+            for i in "$out_dir"/*_a.img; do
+              [ -f "$i" ] && mv "$i" "${i%_a.img}.img"
+            done
+          }
+
+          # 1. Bộ tải đa năng tốc độ cao
+          download_universal_rom() {
+            local url="$1"
+            echo "[INFO] Đang xử lý link tải: $url"
+
+            if [[ "$url" =~ drive\.(usercontent\.)?google\.com ]]; then
+              echo "[INFO] Nhận diện link Google Drive..."
+              if [[ "$url" =~ /folders/ ]]; then
+                python3 -m gdown --folder "$url" -O "$work_dir/"
+              else
+                local file_id=$(python3 -c 'import re, sys; m=re.search(r"(?:id=|/d/)([a-zA-Z0-9_-]{20,})", sys.argv[1]); print(m.group(1) if m else "")' "$url")
+                local gd_ok=false
+
+                if [ -n "$file_id" ] && [ -n "$RCLONE_CONF" ]; then
+                  echo "[INFO] Đang thử tải qua Rclone OAuth (ID: $file_id)..."
+                  if ! command -v rclone >/dev/null 2>&1; then
+                    curl -fsSL https://rclone.org/install.sh | bash >/dev/null
+                  fi
+                  mkdir -p /tmp/rclone_cfg
+                  printf '%s' "$RCLONE_CONF" | tr -d '\r\n ' | base64 -d > /tmp/rclone_cfg/rclone.conf
+
+                  local remote_name="gdrive:"
+                  if ! rclone listremotes --config /tmp/rclone_cfg/rclone.conf | grep -q "^gdrive:$"; then
+                    remote_name=$(rclone listremotes --config /tmp/rclone_cfg/rclone.conf | head -n 1)
+                  fi
+
+                  if [ -n "$remote_name" ] && rclone backend copyid "$remote_name" "$file_id" "$work_dir/" \
+                    --config /tmp/rclone_cfg/rclone.conf \
+                    --drive-acknowledge-abuse \
+                    --stats 5s -v; then
+                    gd_ok=true
+                  else
+                    echo "[WARN] Rclone tải thất bại, chuyển sang dự phòng aria2c/gdown..."
+                  fi
+                  rm -rf /tmp/rclone_cfg
+                fi
+
+                if [ "$gd_ok" = false ]; then
+                  if [ -n "$file_id" ]; then
+                    echo "[INFO] Tải trực tiếp 16 luồng qua drive.usercontent + aria2c (ID: $file_id)..."
+                    local base_gd="https://drive.usercontent.google.com/download?id=${file_id}&export=download&confirm=t"
+                    # Chỉ đọc tối đa 64KB đầu tiên để lấy uuid (tránh curl tải nhầm cả file ROM vào RAM)
+                    local head_chunk=$(curl -sL -c /tmp/gd_cookies.txt -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" "$base_gd" | head -c 65536 | tr -d '\0')
+                    local uuid_val=$(echo "$head_chunk" | grep -oE 'name="uuid" value="[^"]+"' | head -n 1 | cut -d'"' -f4)
+                    local dl_url="$base_gd"
+                    [ -n "$uuid_val" ] && dl_url="${dl_url}&uuid=${uuid_val}"
+                    aria2c -x 16 -s 16 -k 1M --load-cookies=/tmp/gd_cookies.txt -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --content-disposition "$dl_url" -d "$work_dir" || python3 -m gdown "$url" -O "$work_dir/"
+                  else
+                    python3 -m gdown "$url" -O "$work_dir/"
+                  fi
+                fi
+              fi
+
+            elif [[ "$url" =~ pixeldrain\.com/(u|l)/([a-zA-Z0-9]+) ]]; then
+              local type="${BASH_REMATCH[1]}"
+              local id="${BASH_REMATCH[2]}"
+              echo "[INFO] Nhận diện link Pixeldrain ($id)..."
+              if [[ "$type" == "u" ]]; then
+                aria2c -x 16 -s 16 -k 1M --content-disposition "https://pixeldrain.com/api/file/${id}?download" -d "$work_dir"
+              else
+                aria2c -x 16 -s 16 -k 1M --content-disposition "https://pixeldrain.com/api/list/${id}/zip" -d "$work_dir"
+              fi
+
+            elif [[ "$url" =~ gofile\.io/d/([a-zA-Z0-9]+) ]]; then
+              local content_id="${BASH_REMATCH[1]}"
+              echo "[INFO] Nhận diện link Gofile ($content_id)..."
+              local token=$(curl -s -X POST "https://api.gofile.io/accounts" | jq -r ".data.token")
+              local dl_link=$(curl -s -H "Authorization: Bearer $token" "https://api.gofile.io/contents/${content_id}?wt=4fd6sg89d7s6" | jq -r ".data.children | to_entries[0].value.link")
+              aria2c -x 16 -s 16 -k 1M --header="Cookie: accountToken=$token" --content-disposition "$dl_link" -d "$work_dir"
+
+            elif [[ "$url" =~ mediafire\.com ]]; then
+              echo "[INFO] Nhận diện link MediaFire..."
+              local direct_mf=$(curl -sL "$url" | grep -oE "https://download[0-9]+\.mediafire\.com/[^\"]+" | head -n 1)
+              aria2c -x 16 -s 16 -k 1M --content-disposition "$direct_mf" -d "$work_dir"
+
+            elif [[ "$url" =~ sourceforge\.net ]]; then
+              echo "[INFO] Nhận diện link SourceForge..."
+              local sf_url="${url%/download}"
+              aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$sf_url" -d "$work_dir"
+
+            else
+              if [ -f "$work_dir/bin/ddevice/getROM.sh" ]; then
+                sed "/# ==================== NHẬN DIỆN OS ====================/,\$d" "$work_dir/bin/ddevice/getROM.sh" > /tmp/download_only.sh
+                source /tmp/download_only.sh "$url" || aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$url" -d "$work_dir"
+              else
+                aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$url" -d "$work_dir"
+              fi
+            fi
+          }
+
+          download_universal_rom "$INPUT_URL"
+
+          if [[ ! -f "$baserom" ]]; then
+              baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.html" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+          fi
+
+          if [[ ! -f "$baserom" ]] || head -c 512 "$baserom" | grep -qiE "<!DOCTYPE html|<html"; then
+              echo "[ERROR] File tải về bị Google Drive chặn quota IP server (trả về trang HTML thay vì file ROM)."
+              echo "[GỢI Ý] Hãy mở link trên Google Drive -> chọn 'Tạo bản sao' (Make a copy) về Drive của bạn -> chia sẻ công khai link bản sao đó và chạy lại!"
+              exit 1
+          fi
+
+          echo "[INFO] File ROM đã tải: $baserom ($(du -h "$baserom" | cut -f1))"
+          echo "STOCK_BASEROM=$baserom" >> "$GH_ENV"
+
+          rm -rf build/baserom/
+          mkdir -p build/baserom/images/ "$work_dir/bin/ddevice"
+
+          # 2. Giải nén theo định dạng ROM
+          if [[ "$baserom" =~ \.(tgz|tar\.gz)$ ]]; then
+              echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
+              tar -xzf "$baserom" -C build/baserom/
+              rm -f "$baserom"
+              super_img=$(find build/baserom/ -name "super.img" | head -n 1)
+              if [ -n "$super_img" ]; then
+                  process_super_image "$super_img" "build/baserom/images"
+              fi
+          elif [[ "$baserom" =~ \.bin$ ]]; then
+              echo "[INFO] Extracting direct payload.bin..."
+              payload-extract extract -o build/baserom/images/ "$baserom"
+              rm -f "$baserom"
+          else
+              zip_list=$(unzip -Z1 "$baserom" 2>/dev/null || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //" | tr -d '\r')
+
+              if echo "$zip_list" | grep -q "payload\.bin$"; then
+                  extract_from_zip "$baserom" "payload.bin" "build/baserom"
+                  rm -f "$baserom"
+                  payload_file=$(find build/baserom/ -name "payload.bin" | head -n 1)
+                  payload-extract extract -o build/baserom/images/ "$payload_file"
+                  rm -f "$payload_file"
+
+              elif echo "$zip_list" | grep -q "\.br$"; then
+                  echo "[INFO] Extracting new.dat.br..."
+                  7z x -y "$baserom" -obuild/baserom >/dev/null
+                  rm -f "$baserom"
+                  super_list=$(grep "add " build/baserom/dynamic_partitions_op_list | awk "{ print \$2 }")
+                  for part in ${super_list}; do
+                      brotli -d "build/baserom/$part.new.dat.br"
+                      python3 "$work_dir/bin/Linux/x86_64/sdat2img.py" "build/baserom/$part.transfer.list" "build/baserom/$part.new.dat" "build/baserom/images/$part.img"
+                      rm -f "build/baserom/$part.new.dat"
+                  done
+
+              elif echo "$zip_list" | grep -q "super\.img\.zst$"; then
+                  extract_from_zip "$baserom" "super.img.zst" "build/baserom"
+                  rm -f "$baserom"
+                  zst_file=$(find build/baserom/ -name "super.img.zst" | head -n 1)
+                  zstd -d --rm "$zst_file" -o build/baserom/super.img
+                  process_super_image "build/baserom/super.img" "build/baserom/images"
+
+              elif echo "$zip_list" | grep -q "super\.img$"; then
+                  extract_from_zip "$baserom" "super.img" "build/baserom"
+                  rm -f "$baserom"
+                  super_img=$(find build/baserom/ -name "super.img" | head -n 1)
+                  process_super_image "$super_img" "build/baserom/images"
+
+              elif echo "$zip_list" | grep -q "super\.img\."; then
+                  echo "[INFO] Extracting split super.img.*..."
+                  unzip -o -j "$baserom" "*super.img.*" -d build/baserom || 7z e -y "$baserom" "*super.img.*" -r -obuild/baserom
+                  rm -f "$baserom"
+                  /usr/bin/simg2img build/baserom/*super.img.* build/baserom/super.img
+                  rm -f build/baserom/*super.img.*
+                  process_super_image "build/baserom/super.img" "build/baserom/images"
+
+              else
+                  echo "[ERROR] Định dạng ROM không hỗ trợ! Danh sách file trong gói:"
+                  echo "$zip_list" | head -n 20
+                  exit 1
+              fi
+          fi
+
+          find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "vendor.img" -delete
+
+          # 3. Bung các phân vùng cần thiết
+          for part in system system_ext product vendor; do
+              img_path="$work_dir/build/baserom/images/${part}.img"
+              bak_path="${img_path}.bak"
+              if [ -f "$img_path" ]; then
+                  echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1))..."
+                  ln -f "$img_path" "$bak_path"
+                  if ! ( extract_partition "$img_path" "$work_dir/build/baserom/images" ); then
+                      echo "[WARNING] extract_partition failed for ${part}.img, restoring backup and trying fallback..."
+                      mv -f "$bak_path" "$img_path"
+                      file "$img_path" || true
+                      rm -rf "$work_dir/build/baserom/images/${part}"
+                      mkdir -p /mnt/rom_part
+                      umount /mnt/rom_part 2>/dev/null || true
+                      modprobe erofs 2>/dev/null || true
+                      modprobe f2fs 2>/dev/null || true
+                      if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$work_dir/build/baserom/images/${part}" "$img_path" 2>/dev/null; then
+                          echo "[INFO] Fallback fsck.erofs extracted ${part}.img successfully."
+                      elif mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
+                          mkdir -p "$work_dir/build/baserom/images/${part}"
+                          cp -rf /mnt/rom_part/. "$work_dir/build/baserom/images/${part}/" || true
+                          umount /mnt/rom_part
+                          echo "[INFO] Fallback loop-mount extracted ${part}.img successfully."
+                      else
+                          mkdir -p "$work_dir/build/baserom/images/${part}"
+                          7z x -y "$img_path" -o"$work_dir/build/baserom/images/${part}"
+                      fi
+                  fi
+                  rm -f "$img_path" "$bak_path"
+              fi
+          done
+          EOF
+
+      - name: Extract Framework
+        run: |
+          sudo chmod +x frameworkExtract.sh
+          sudo env GITHUB_ENV="$GITHUB_ENV" GITHUB_OUTPUT="$GITHUB_OUTPUT" bash frameworkExtract.sh stock "${{ env.STOCK_BASEROM }}"
+
+      - name: Append Optional Files & Folders
+        if: ${{ inputs.include_settings || inputs.include_powerkeeper || inputs.include_product_overlay || inputs.include_product_etc }}
+        env:
+          INC_SETTINGS: ${{ inputs.include_settings }}
+          INC_POWERKEEPER: ${{ inputs.include_powerkeeper }}
+          INC_OVERLAY: ${{ inputs.include_product_overlay }}
+          INC_ETC: ${{ inputs.include_product_etc }}
+        run: |
+          sudo env \
+            INC_SETTINGS="$INC_SETTINGS" \
+            INC_POWERKEEPER="$INC_POWERKEEPER" \
+            INC_OVERLAY="$INC_OVERLAY" \
+            INC_ETC="$INC_ETC" \
+            DUMP_STOCK_PATH="${{ env.DUMP_STOCK_PATH }}" \
+            bash << 'EOF'
+          work_dir=$(pwd)
+          base_img_dir="$work_dir/build/baserom/images"
+          tmp_dir="/tmp/add_optional_items"
+          rm -rf "$tmp_dir"
+          mkdir -p "$tmp_dir"
+          has_added=false
+
+          copy_item() {
+            local rel_path="$1"
+            local part_prefix="${rel_path%%/*}"
+            local src_item="$base_img_dir/$rel_path"
+
+            if [ ! -e "$src_item" ] && [ -e "$base_img_dir/$part_prefix/$rel_path" ]; then
+              src_item="$base_img_dir/$part_prefix/$rel_path"
+            fi
+
+            if [ -e "$src_item" ]; then
+              mkdir -p "$tmp_dir/$(dirname "$rel_path")"
+              cp -rf "$src_item" "$tmp_dir/$rel_path"
+              echo "[FOUND] Đã thêm $rel_path vào gói Framework"
+              has_added=true
+              return 0
+            else
+              echo "[WARNING] Không tìm thấy đường dẫn: $rel_path"
+              return 1
+            fi
+          }
+
+          [ "$INC_SETTINGS" == "true" ] && copy_item "system_ext/priv-app/Settings/Settings.apk" || true
+
+          if [ "$INC_POWERKEEPER" == "true" ]; then
+            if ! copy_item "system_ext/app/PowerKeeper/PowerKeeper.apk"; then
+              copy_item "system/app/PowerKeeper/PowerKeeper.apk" || true
+            fi
+          fi
+
+          [ "$INC_OVERLAY" == "true" ] && copy_item "product/overlay" || true
+          [ "$INC_ETC" == "true" ] && copy_item "product/etc" || true
+
+          if [ "$has_added" == "true" ]; then
+            pushd "$tmp_dir" > /dev/null
+            zip -ur "$DUMP_STOCK_PATH" ./*
+            popd > /dev/null
+          fi
+          rm -rf "$tmp_dir"
+          EOF
+
+      - name: Upload Framework to Artifacts
+        uses: actions/upload-artifact@v4
+        if: env.DUMP_STOCK_PATH != ''
+        with:
+          name: ${{ env.DUMP_STOCK_NAME }}
+          path: ${{ env.DUMP_STOCK_PATH }}
+          retention-days: 7
+
+      - name: Prepare Release Info
+        id: release_info
+        if: env.DUMP_STOCK_PATH != ''
+        env:
+          ROM_TITLE: ${{ inputs.rom_title }}
+          RAW_CHANGELOG: ${{ inputs.rom_changelog }}
+          INPUT_URL: ${{ inputs.input_url }}
+          INC_SETTINGS: ${{ inputs.include_settings }}
+          INC_POWERKEEPER: ${{ inputs.include_powerkeeper }}
+          INC_OVERLAY: ${{ inputs.include_product_overlay }}
+          INC_ETC: ${{ inputs.include_product_etc }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+        run: |
+          TAG_NAME="Framework_$(date +'%Y%m%d_%H%M%S')"
+          BUILD_TIME="$(date +'%Y-%m-%d %H:%M:%S')"
+          echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "**Bản ROM:** \`$ROM_TITLE\`"
+            echo ""
+            if [ -n "$RAW_CHANGELOG" ]; then
+              printf "%b\n\n---\n" "$RAW_CHANGELOG"
+            fi
+            echo "### Chi tiết trích xuất"
+            echo "- **URL nguồn:** \`$INPUT_URL\`"
+            echo "- **Kèm Settings.apk:** \`$INC_SETTINGS\`"
+            echo "- **Kèm PowerKeeper.apk:** \`$INC_POWERKEEPER\`"
+            echo "- **Kèm product/overlay:** \`$INC_OVERLAY\`"
+            echo "- **Kèm product/etc:** \`$INC_ETC\`"
+            echo "- **Người thực hiện:** \`$BUILDER_NAME\`"
+            echo "- **Thời gian:** \`$BUILD_TIME\`"
+          } > /tmp/release_body.md
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        if: env.DUMP_STOCK_PATH != ''
+        with:
+          tag_name: ${{ steps.release_info.outputs.tag_name }}
+          name: "Framework - ${{ inputs.rom_title }}"
+          body_path: /tmp/release_body.md
+          files: |
+            ${{ env.DUMP_STOCK_PATH }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
