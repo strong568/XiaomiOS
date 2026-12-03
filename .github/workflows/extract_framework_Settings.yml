@@ -348,9 +348,10 @@ jobs:
               echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
               tar -xzf "$baserom" -C build/baserom/
               rm -f "$baserom"
-              super_img=$(find build/baserom/ -name "super.img" | head -n 1)
+              super_img=$(find build/baserom/ -iname "super*.img*" -o -iname "super*.zst" -o -iname "super*.lz4" -o -iname "super*.gz" | head -n 1)
               if [ -n "$super_img" ]; then
-                  process_super_image "$super_img" "build/baserom/images"
+                  mv -f "$super_img" "build/baserom/super.img"
+                  process_super_image "build/baserom/super.img" "build/baserom/images"
               fi
           elif [[ "$baserom" =~ \.bin$ ]]; then
               echo "[INFO] Extracting direct payload.bin..."
@@ -359,14 +360,14 @@ jobs:
           else
               zip_list=$(unzip -Z1 "$baserom" 2>/dev/null || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //" | tr -d '\r')
 
-              if echo "$zip_list" | grep -q "payload\.bin$"; then
+              if echo "$zip_list" | grep -qi "payload\.bin$"; then
                   extract_from_zip "$baserom" "payload.bin" "build/baserom"
                   rm -f "$baserom"
-                  payload_file=$(find build/baserom/ -name "payload.bin" | head -n 1)
+                  payload_file=$(find build/baserom/ -iname "payload.bin" | head -n 1)
                   payload-extract extract -o build/baserom/images/ "$payload_file"
                   rm -f "$payload_file"
 
-              elif echo "$zip_list" | grep -q "\.br$"; then
+              elif echo "$zip_list" | grep -qi "\.br$"; then
                   echo "[INFO] Extracting new.dat.br..."
                   7z x -y "$baserom" -obuild/baserom >/dev/null
                   rm -f "$baserom"
@@ -377,20 +378,16 @@ jobs:
                       rm -f "build/baserom/$part.new.dat"
                   done
 
-              elif echo "$zip_list" | grep -q "super\.img\.zst$"; then
-                  extract_from_zip "$baserom" "super.img.zst" "build/baserom"
+              elif echo "$zip_list" | grep -qiE "super.*\.(img|zst|lz4|gz)$"; then
+                  super_entry=$(echo "$zip_list" | grep -iE "super.*\.(img|zst|lz4|gz)$" | head -n 1)
+                  echo "[INFO] Tìm thấy file super: $super_entry"
+                  extract_from_zip "$baserom" "$(basename "$super_entry")" "build/baserom"
                   rm -f "$baserom"
-                  zst_file=$(find build/baserom/ -name "super.img.zst" | head -n 1)
-                  zstd -d --rm "$zst_file" -o build/baserom/super.img
+                  extracted_super=$(find build/baserom/ -type f -iname "super*" | head -n 1)
+                  mv -f "$extracted_super" "build/baserom/super.img"
                   process_super_image "build/baserom/super.img" "build/baserom/images"
 
-              elif echo "$zip_list" | grep -q "super\.img$"; then
-                  extract_from_zip "$baserom" "super.img" "build/baserom"
-                  rm -f "$baserom"
-                  super_img=$(find build/baserom/ -name "super.img" | head -n 1)
-                  process_super_image "$super_img" "build/baserom/images"
-
-              elif echo "$zip_list" | grep -q "super\.img\."; then
+              elif echo "$zip_list" | grep -qi "super\.img\."; then
                   echo "[INFO] Extracting split super.img.*..."
                   unzip -o -j "$baserom" "*super.img.*" -d build/baserom || 7z e -y "$baserom" "*super.img.*" -r -obuild/baserom
                   rm -f "$baserom"
@@ -399,8 +396,8 @@ jobs:
                   process_super_image "build/baserom/super.img" "build/baserom/images"
 
               else
-                  echo "[ERROR] Định dạng ROM không hỗ trợ! Danh sách file trong gói:"
-                  echo "$zip_list" | head -n 20
+                  echo "[ERROR] Định dạng ROM không hỗ trợ! Các file liên quan trong gói:"
+                  echo "$zip_list" | grep -iE "super|payload|system|\.dat|\.img|\.zst" | head -n 30
                   exit 1
               fi
           fi
