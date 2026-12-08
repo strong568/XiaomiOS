@@ -129,6 +129,20 @@ jobs:
               _exit(0);
           }
 
+          FILE *fopen(const char *pathname, const char *mode) {
+              if (pathname && strcmp(pathname, "/proc/self/status") == 0) {
+                  log_dbg("[HOOK] Intercepted fopen(/proc/self/status) -> spoofed TracerPid: 0");
+                  FILE *f = tmpfile();
+                  if (f) {
+                      fputs("Name:\tinstaller.bin\nState:\tR (running)\nPid:\t1234\nPPid:\t1233\nTracerPid:\t0\n", f);
+                      rewind(f);
+                      return f;
+                  }
+              }
+              FILE *(*orig)(const char *, const char *) = dlsym(RTLD_NEXT, "fopen");
+              return orig ? orig(pathname, mode) : NULL;
+          }
+
           int statvfs(const char *path, struct statvfs *buf) {
               int (*orig)(const char *, struct statvfs *) = dlsym(RTLD_NEXT, "statvfs");
               if (orig) orig(path, buf);
@@ -593,7 +607,7 @@ jobs:
                     cd /tmp/probe_rom
                     echo "=== Attempt #$attempt (elf_map_run) ===" >> "$STRACE_LOG"
                     if [ "$has_strace" = true ]; then
-                      { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" strace -f -s 120 -e trace=file,process,write LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin > /tmp/probe_out.txt 2>> "$STRACE_LOG" || true
+                      { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" strace -f -s 120 -e trace=file,process,write -- env LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin > /tmp/probe_out.txt 2>> "$STRACE_LOG" || true
                     else
                       { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin > /tmp/probe_out.txt 2>&1 || true
                     fi
