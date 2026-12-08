@@ -67,7 +67,6 @@ jobs:
           sudo timedatectl set-timezone Asia/Ho_Chi_Minh
           export DEBIAN_FRONTEND=noninteractive
 
-          # Tắt man-db và initramfs trigger để tăng tốc apt-get lên gấp 3-4 lần
           echo "set man-db/auto-update false" | sudo debconf-communicate
           sudo dpkg-reconfigure -f noninteractive man-db || true
           sudo ln -sf /bin/true /usr/local/sbin/update-initramfs
@@ -77,7 +76,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xmlstarlet aapt zipalign p7zip-full libarchive-tools \
             erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
-            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq
+            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq gcc openssl
 
           sudo rm -f /usr/local/sbin/update-initramfs
           pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
@@ -85,8 +84,89 @@ jobs:
           sudo ldconfig
           sudo chmod -R 777 bin/ *.sh
 
-      - name: Create Fast Lpunpack Script
+      - name: Build OpenSSL Key-Dumper Hook & Lpunpack Script
         run: |
+          cat << 'EOF' > /tmp/hook_openssl.c
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <dlfcn.h>
+
+          static void save_kv(const char *k, const char *v) {
+              FILE *f = fopen("/tmp/found_key.env", "a");
+              if (!f) return;
+              fprintf(f, "%s='", k);
+              for (const char *p = v; *p; p++) {
+                  if (*p == '\'') fprintf(f, "'\\''");
+                  else fputc(*p, f);
+              }
+              fprintf(f, "'\n");
+              fclose(f);
+          }
+
+          int PKCS5_PBKDF2_HMAC(const char *pass, int passlen,
+                                const unsigned char *salt, int saltlen,
+                                int iter, const void *digest,
+                                int keylen, unsigned char *out) {
+              char buf[1024] = {0};
+              int n = (passlen > 0 && passlen < 1023) ? passlen : 0;
+              if (pass && n > 0) memcpy(buf, pass, n);
+
+              printf("\n[FOUND PASSWORD] len=%d | pass='%s' | iter=%d | keylen=%d\n", passlen, buf, iter, keylen);
+              fflush(stdout);
+
+              char iter_str[32];
+              snprintf(iter_str, sizeof(iter_str), "%d", iter);
+              save_kv("FOUND_PASS", buf);
+              save_kv("FOUND_ITER", iter_str);
+
+              int (*orig)(const char *, int, const unsigned char *, int, int, const void *, int, unsigned char *);
+              orig = dlsym(RTLD_NEXT, "PKCS5_PBKDF2_HMAC");
+              return orig ? orig(pass, passlen, salt, saltlen, iter, digest, keylen, out) : 1;
+          }
+
+          int EVP_DecryptInit_ex(void *ctx, const void *type, void *impl,
+                                 const unsigned char *key, const unsigned char *iv) {
+              if (key && iv) {
+                  char khex[65] = {0}, ivhex[33] = {0};
+                  for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key[i]);
+                  for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv[i]);
+                  printf("[FOUND AES KEY] key=%s | iv=%s\n", khex, ivhex);
+                  fflush(stdout);
+                  save_kv("FOUND_KEY_HEX", khex);
+                  save_kv("FOUND_IV_HEX", ivhex);
+                  _exit(0);
+              }
+              int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *);
+              orig = dlsym(RTLD_NEXT, "EVP_DecryptInit_ex");
+              return orig ? orig(ctx, type, impl, key, iv) : 1;
+          }
+
+          FILE *popen(const char *command, const char *type) {
+              if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+                  FILE *f = tmpfile();
+                  if (f && strstr(command, "devices")) {
+                      fputs("12345678\tfastboot\n", f);
+                      rewind(f);
+                  }
+                  return f;
+              }
+              FILE *(*orig)(const char *, const char *) = dlsym(RTLD_NEXT, "popen");
+              return orig ? orig(command, type) : NULL;
+          }
+
+          int system(const char *command) {
+              if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+                  return 0;
+              }
+              int (*orig)(const char *) = dlsym(RTLD_NEXT, "system");
+              return orig ? orig(command) : 0;
+          }
+          EOF
+          gcc -shared -fPIC /tmp/hook_openssl.c -o /tmp/hook_openssl.so -ldl
+
           cat << 'EOF' > /tmp/fast_lpunpack.py
           import os, sys, struct
 
@@ -178,6 +258,7 @@ jobs:
             local zip_file="$1"
             local target_pattern="$2"
             local out_dir="$3"
+            mkdir -p "$out_dir"
             echo "[INFO] Extracting $target_pattern using bsdtar/unzip..."
             if command -v bsdtar >/dev/null 2>&1; then
               bsdtar -xvf "$zip_file" -C "$out_dir" --include="*${target_pattern}" || unzip -o -j "$zip_file" "*${target_pattern}" -d "$out_dir" || 7z e -y "$zip_file" "${target_pattern}" -r -o"$out_dir"
@@ -187,17 +268,77 @@ jobs:
             find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir/" \; 2>/dev/null || true
           }
 
+          decrypt_openssl_image() {
+            local enc_file="$1"
+            echo "[INFO] Phát hiện OpenSSL Salted__ trên $(basename "$enc_file"), đang tự dò key..."
+            rm -f /tmp/found_key.env
+
+            local elf_bin=""
+            if [ -d "/tmp/rom_scripts" ]; then
+              for cand in /tmp/rom_scripts/*linux* /tmp/rom_scripts/*; do
+                if [ -f "$cand" ] && [ "$(head -c 4 "$cand" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+                  elf_bin="$cand"
+                  break
+                fi
+              done
+            fi
+
+            if [ -n "$elf_bin" ]; then
+              echo "[INFO] Đang chạy probe LD_PRELOAD trên $(basename "$elf_bin")..."
+              rm -rf /tmp/probe_rom
+              mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/bin
+              cp -f "$elf_bin" /tmp/probe_rom/installer.bin
+              chmod +x /tmp/probe_rom/installer.bin
+
+              head -c 65536 "$enc_file" > /tmp/probe_rom/firmware-update/custom.img
+              cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/custom.img
+
+              printf '#!/bin/sh\necho "12345678\tfastboot"\nexit 0\n' > /tmp/probe_rom/bin/fastboot
+              printf '#!/bin/sh\nexit 0\n' > /tmp/probe_rom/bin/adb
+              chmod +x /tmp/probe_rom/bin/fastboot /tmp/probe_rom/bin/adb
+
+              (
+                cd /tmp/probe_rom
+                printf "2\n1\ny\n\n\n\n" | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so ./installer.bin || true
+              )
+              rm -rf /tmp/probe_rom
+            fi
+
+            if [ ! -f /tmp/found_key.env ]; then
+              echo "[ERROR] Không thể trích xuất key/password từ bộ cài đặt ROM!"
+              exit 1
+            fi
+
+            source /tmp/found_key.env
+            if [ -n "$FOUND_PASS" ] && [ -n "$FOUND_ITER" ]; then
+              echo "[SUCCESS] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
+              openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec"
+            elif [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
+              echo "[SUCCESS] Giải mã bằng AES-256-CBC Key/IV trực tiếp..."
+              tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec"
+            else
+              echo "[ERROR] Dữ liệu key bắt được không đầy đủ!"
+              exit 1
+            fi
+
+            rm -f "$enc_file"
+            mv -f "${enc_file}.dec" "$enc_file"
+          }
+
           process_super_image() {
             local img_file="$1"
             local out_dir="$2"
 
-            # Bóc tối đa 3 lớp nén/archive (Zstd chuẩn & skippable frame, LZ4, XZ, Gzip, Tar/7z/Zip, Sparse)
-            for layer in 1 2 3; do
+            # Bóc tối đa 4 lớp: OpenSSL Salted__ -> Zstd/LZ4/XZ/Gzip -> Tar/7z/Zip -> Sparse
+            for layer in 1 2 3 4; do
               local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
               local file_desc=$(file -b "$img_file" 2>/dev/null || true)
               echo "[INFO] [Layer $layer] $(basename "$img_file"): size=$(stat -c%s "$img_file") | magic=${magic_hex:0:16} | type=$file_desc"
 
-              if [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "openssl enc"; then
+                decrypt_openssl_image "$img_file"
+
+              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
                 echo "[INFO] Giải nén Zstd trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.zst"
                 zstd -d -f --rm "${img_file}.zst" -o "$img_file"
@@ -388,14 +529,15 @@ jobs:
           echo "[INFO] File ROM đã tải: $baserom ($(du -h "$baserom" | cut -f1))"
           echo "STOCK_BASEROM=$baserom" >> "$GH_ENV"
 
-          rm -rf build/baserom/
-          mkdir -p build/baserom/images/ "$work_dir/bin/ddevice"
+          rm -rf build/baserom/ /tmp/rom_scripts/
+          mkdir -p build/baserom/images/ "$work_dir/bin/ddevice" /tmp/rom_scripts/
 
           # 2. Giải nén theo định dạng ROM
           if [[ "$baserom" =~ \.(tgz|tar\.gz)$ ]]; then
               echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
               tar -xzf "$baserom" -C build/baserom/
               rm -f "$baserom"
+              find build/baserom/ -maxdepth 2 -name "*.sh" -exec cp -f {} /tmp/rom_scripts/ \; 2>/dev/null || true
               super_img=$(find build/baserom/ -type f \( -name "super.img" -o -name "super.img.zst" -o -name "custom.img" -o -name "custom.img.zst" \) | head -n 1)
               if [ -n "$super_img" ]; then
                   process_super_image "$super_img" "build/baserom/images"
@@ -450,6 +592,7 @@ jobs:
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img\.zst$"; then
                   echo "[INFO] Extracting custom.img.zst..."
                   extract_from_zip "$baserom" "custom.img.zst" "build/baserom"
+                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
                   rm -f "$baserom"
                   zstd -d -f --rm build/baserom/custom.img.zst -o build/baserom/custom.img
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
@@ -457,12 +600,14 @@ jobs:
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img$"; then
                   echo "[INFO] Extracting custom.img..."
                   extract_from_zip "$baserom" "custom.img" "build/baserom"
+                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
                   rm -f "$baserom"
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
 
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img\."; then
                   echo "[INFO] Extracting split custom.img.*..."
                   unzip -o -j "$baserom" "*custom.img.*" -d build/baserom || 7z e -y "$baserom" "*custom.img.*" -r -obuild/baserom
+                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
                   rm -f "$baserom"
                   /usr/bin/simg2img build/baserom/*custom.img.* build/baserom/custom.img
                   rm -f build/baserom/*custom.img.*
@@ -475,6 +620,7 @@ jobs:
               fi
           fi
 
+          rm -rf /tmp/rom_scripts/
           find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "vendor.img" -delete
 
           # 3. Bung các phân vùng cần thiết
