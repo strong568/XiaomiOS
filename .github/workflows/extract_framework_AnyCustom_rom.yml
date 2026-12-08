@@ -468,20 +468,37 @@ jobs:
             rm -f "$cand_file"
 
             {
-              [ -d "/tmp/rom_scripts" ] && grep -hEao '[A-Za-z0-9_@./#&+-]{3,64}' /tmp/rom_scripts/* 2>/dev/null || true
-              [ -n "$elf_bin" ] && strings -n 3 "$elf_bin" 2>/dev/null | grep -vE '^(__|traceiter|__tracepoint|__ksymtab|__kcrctab)' || true
-            } | grep -E '(pass|pwd|key|secret|enc|crypt|salt|iter|elite|rom|peridot|xiaomi|os4|custom|unlock|flash|openssl)' -i \
-              | awk '!seen[$0]++' | head -n 500 > "$cand_file" || true
+              printf '%s\n' "" "elite" "eliterom" "eliteromlite" "peridot" "os4" "os4.0.3.0" "chinastable" "a17" "xiaomi" "custom" "rom" "password" "123456"
+              if [ -d "/tmp/rom_scripts" ]; then
+                for sf in /tmp/rom_scripts/*; do
+                  [ -f "$sf" ] || continue
+                  [ "$sf" = "$elf_bin" ] && continue
+                  grep -hEao '[A-Za-z0-9_@./#&+-]{3,64}' "$sf" 2>/dev/null || true
+                done
+              fi
+              if [ -n "$elf_bin" ]; then
+                strings -n 3 "$elf_bin" 2>/dev/null \
+                  | grep -vE '^(__|traceiter|android_rvh_|android_vh_|kallsyms|ksymtab|kcrctab|__tracepoint)' \
+                  | grep -E '(pass|pwd|key|secret|enc|crypt|salt|iter|elite|rom|peridot|xiaomi|os4|custom|unlock|flash|openssl)' -i || true
+              fi
+            } | awk '!seen[$0]++' | head -n 800 > "$cand_file" || true
 
             local cand_count
             cand_count=$(wc -l < "$cand_file" 2>/dev/null || echo 0)
-            echo "[PROBE-LOG] Candidate count: $cand_count" >> "$PROBE_LOG"
+            echo "[PROBE-LOG] Filtered candidate count: $cand_count" >> "$PROBE_LOG"
+
+            if [ -n "$elf_bin" ]; then
+              echo "--- Strings around custom.img / pass / key / Salted ---" >> "$PROBE_LOG"
+              strings -n 4 "$elf_bin" 2>/dev/null \
+                | grep -vE '^(__|traceiter|android_rvh_|android_vh_)' \
+                | grep -iE '(custom\.img|salted|openssl|pbkdf2|aes-|password|passwd|passkey|decrypt|encrypt)' \
+                | head -n 40 >> "$PROBE_LOG" 2>/dev/null || true
+            fi
 
             local idx=0
             while IFS= read -r pw; do
-              [ -z "$pw" ] && continue
               idx=$((idx + 1))
-              [ $((idx % 25)) -eq 1 ] && echo "[PROBE-LOG] Progress: candidate #$idx/$cand_count ('${pw:0:32}')" >> "$PROBE_LOG"
+              [ $((idx % 50)) -eq 1 ] && echo "[PROBE-LOG] Progress: candidate #$idx/$cand_count ('${pw:0:32}')" >> "$PROBE_LOG"
               if try_openssl_modes_on_sample "$sample_enc" "$sample_dec" "$pw"; then
                 echo "[PROBE-LOG] MATCHED candidate #$idx pass='$pw'" >> "$PROBE_LOG"
                 rm -f "$sample_dec" "$cand_file"
@@ -489,7 +506,7 @@ jobs:
               fi
             done < "$cand_file"
 
-            echo "[PROBE-LOG] Exhausted $idx candidates without valid sample header." >> "$PROBE_LOG"
+            echo "[PROBE-LOG] Exhausted $idx filtered candidates without valid sample header." >> "$PROBE_LOG"
             rm -f "$sample_dec" "$cand_file"
             return 1
           }
