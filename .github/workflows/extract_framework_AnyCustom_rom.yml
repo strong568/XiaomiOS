@@ -85,7 +85,7 @@ jobs:
           sudo ldconfig
           sudo chmod -R 777 bin/ *.sh
 
-      - name: Build OpenSSL Key-Dumper Hook & Lpunpack Script
+      - name: Build OpenSSL Key-Dumper Hook, Fallback ELF Loader & Lpunpack Script
         run: |
           cat << 'EOF' > /tmp/hook_openssl.c
           #define _GNU_SOURCE
@@ -200,6 +200,67 @@ jobs:
           EOF
           gcc -shared -fPIC /tmp/hook_openssl.c -o /tmp/hook_openssl.so -ldl
 
+          cat << 'EOF' > /tmp/elf_map_run.c
+          #define _GNU_SOURCE
+          #include <elf.h>
+          #include <fcntl.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv, char **envp) {
+              if (argc < 2) return 1;
+              int fd = open(argv[1], O_RDONLY);
+              if (fd < 0) { perror("open"); return 1; }
+
+              Elf64_Ehdr eh;
+              if (pread(fd, &eh, sizeof(eh), 0) != sizeof(eh)) { perror("pread ehdr"); return 1; }
+              if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) {
+                  fprintf(stderr, "Not an ELF file\n");
+                  return 1;
+              }
+
+              Elf64_Phdr *ph = calloc(eh.e_phnum, sizeof(Elf64_Phdr));
+              if (pread(fd, ph, eh.e_phnum * sizeof(Elf64_Phdr), eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof(Elf64_Phdr))) {
+                  perror("pread phdr");
+                  return 1;
+              }
+
+              for (int i = 0; i < eh.e_phnum; i++) {
+                  if (ph[i].p_type != PT_LOAD) continue;
+                  size_t page = 0x1000;
+                  uintptr_t aligned_va = ph[i].p_vaddr & ~(page - 1);
+                  size_t delta = ph[i].p_vaddr - aligned_va;
+                  size_t map_len = ((ph[i].p_memsz + delta + page - 1) / page) * page;
+
+                  void *addr = mmap((void *)aligned_va, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                  if (addr == MAP_FAILED) {
+                      addr = mmap((void *)aligned_va, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  }
+                  if (addr == MAP_FAILED) { perror("mmap"); return 1; }
+
+                  if (ph[i].p_filesz > 0) {
+                      pread(fd, (uint8_t *)addr + delta, ph[i].p_filesz, ph[i].p_offset);
+                  }
+                  int prot = 0;
+                  if (ph[i].p_flags & PF_R) prot |= PROT_READ;
+                  if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
+                  if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
+                  mprotect(addr, map_len, prot | PROT_READ | PROT_WRITE);
+              }
+
+              close(fd);
+              void (*entry)(void) = (void (*)(void))eh.e_entry;
+              entry();
+              return 0;
+          }
+          EOF
+          gcc -O2 /tmp/elf_map_run.c -o /tmp/elf_map_run
+
           cat << 'EOF' > /tmp/fast_lpunpack.py
           import os, sys, struct
 
@@ -308,6 +369,16 @@ jobs:
             7z e -y "$zip_file" -o"$out_dir" -x'!*.img*' -x'!*.bin' -x'!*.dat*' -x'!*.br' -x'!*.zst' >/dev/null 2>&1 || true
           }
 
+          find_ld_so() {
+            for p in /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2; do
+              if [ -x "$p" ] || [ -f "$p" ]; then
+                echo "$p"
+                return 0
+              fi
+            done
+            return 1
+          }
+
           decrypt_openssl_image() {
             local enc_file="$1"
             echo "[INFO] Phát hiện OpenSSL Salted__ trên $(basename "$enc_file"), đang tự dò key..."
@@ -324,7 +395,7 @@ jobs:
             fi
 
             if [ -n "$elf_bin" ]; then
-              echo "[INFO] Đang chạy probe LD_PRELOAD trên $(basename "$elf_bin")..."
+              echo "[INFO] Đang chạy probe trên $(basename "$elf_bin") (file: $(file -b "$elf_bin" 2>/dev/null || true))..."
               rm -rf /tmp/probe_rom
               mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/images /tmp/probe_rom/bin
               cp -f /tmp/rom_scripts/* /tmp/probe_rom/ 2>/dev/null || true
@@ -339,11 +410,24 @@ jobs:
               printf '#!/bin/sh\nexit 0\n' > /tmp/probe_rom/bin/adb
               chmod +x /tmp/probe_rom/bin/fastboot /tmp/probe_rom/bin/adb
 
+              local ld_bin
+              ld_bin=$(find_ld_so || true)
+
               for ans in "2\ny\ny\n\n\n" "1\ny\ny\n\n\n" "y\n2\ny\n\n\n" "y\n1\ny\n\n\n"; do
-                (
-                  cd /tmp/probe_rom
-                  printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so ./installer.bin || true
-                )
+                if [ -n "$ld_bin" ]; then
+                  (
+                    cd /tmp/probe_rom
+                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin || true
+                  )
+                fi
+                [ -f /tmp/found_key.env ] && break
+
+                if [ -x /tmp/elf_map_run ]; then
+                  (
+                    cd /tmp/probe_rom
+                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin || true
+                  )
+                fi
                 [ -f /tmp/found_key.env ] && break
               done
               rm -rf /tmp/probe_rom
