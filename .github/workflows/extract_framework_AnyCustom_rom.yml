@@ -77,6 +77,7 @@ jobs:
             xmlstarlet aapt zipalign p7zip-full libarchive-tools \
             erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
             zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq gcc openssl
+          sudo apt-get clean
 
           sudo rm -f /usr/local/sbin/update-initramfs
           pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
@@ -93,6 +94,7 @@ jobs:
           #include <string.h>
           #include <unistd.h>
           #include <dlfcn.h>
+          #include <sys/statvfs.h>
 
           static void save_kv(const char *k, const char *v) {
               FILE *f = fopen("/tmp/found_key.env", "a");
@@ -106,15 +108,43 @@ jobs:
               fclose(f);
           }
 
+          static void dump_key_iv_and_exit(const unsigned char *key, const unsigned char *iv) {
+              char khex[65] = {0}, ivhex[33] = {0};
+              for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key[i]);
+              for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv[i]);
+              printf("\n[FOUND AES KEY] key=%s | iv=%s\n", khex, ivhex);
+              fflush(stdout);
+              save_kv("FOUND_KEY_HEX", khex);
+              save_kv("FOUND_IV_HEX", ivhex);
+              _exit(0);
+          }
+
+          int statvfs(const char *path, struct statvfs *buf) {
+              int (*orig)(const char *, struct statvfs *) = dlsym(RTLD_NEXT, "statvfs");
+              if (orig) orig(path, buf);
+              if (buf) {
+                  if (buf->f_bsize == 0) buf->f_bsize = 4096;
+                  if (buf->f_frsize == 0) buf->f_frsize = 4096;
+                  buf->f_blocks = 100000000ULL;
+                  buf->f_bfree  = 100000000ULL;
+                  buf->f_bavail = 100000000ULL;
+              }
+              return 0;
+          }
+
           int PKCS5_PBKDF2_HMAC(const char *pass, int passlen,
                                 const unsigned char *salt, int saltlen,
                                 int iter, const void *digest,
                                 int keylen, unsigned char *out) {
               char buf[1024] = {0};
-              int n = (passlen > 0 && passlen < 1023) ? passlen : 0;
-              if (pass && n > 0) memcpy(buf, pass, n);
+              size_t real_len = 0;
+              if (pass) {
+                  real_len = (passlen < 0) ? strlen(pass) : (size_t)passlen;
+                  if (real_len > 1023) real_len = 1023;
+                  memcpy(buf, pass, real_len);
+              }
 
-              printf("\n[FOUND PASSWORD] len=%d | pass='%s' | iter=%d | keylen=%d\n", passlen, buf, iter, keylen);
+              printf("\n[FOUND PASSWORD] len=%zu | pass='%s' | iter=%d | keylen=%d\n", real_len, buf, iter, keylen);
               fflush(stdout);
 
               char iter_str[32];
@@ -130,18 +160,21 @@ jobs:
           int EVP_DecryptInit_ex(void *ctx, const void *type, void *impl,
                                  const unsigned char *key, const unsigned char *iv) {
               if (key && iv) {
-                  char khex[65] = {0}, ivhex[33] = {0};
-                  for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key[i]);
-                  for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv[i]);
-                  printf("[FOUND AES KEY] key=%s | iv=%s\n", khex, ivhex);
-                  fflush(stdout);
-                  save_kv("FOUND_KEY_HEX", khex);
-                  save_kv("FOUND_IV_HEX", ivhex);
-                  _exit(0);
+                  dump_key_iv_and_exit(key, iv);
               }
               int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *);
               orig = dlsym(RTLD_NEXT, "EVP_DecryptInit_ex");
               return orig ? orig(ctx, type, impl, key, iv) : 1;
+          }
+
+          int EVP_CipherInit_ex(void *ctx, const void *type, void *impl,
+                                const unsigned char *key, const unsigned char *iv, int enc) {
+              if (enc == 0 && key && iv) {
+                  dump_key_iv_and_exit(key, iv);
+              }
+              int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *, int);
+              orig = dlsym(RTLD_NEXT, "EVP_CipherInit_ex");
+              return orig ? orig(ctx, type, impl, key, iv, enc) : 1;
           }
 
           FILE *popen(const char *command, const char *type) {
@@ -268,6 +301,13 @@ jobs:
             find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir/" \; 2>/dev/null || true
           }
 
+          extract_scripts_from_zip() {
+            local zip_file="$1"
+            local out_dir="$2"
+            mkdir -p "$out_dir"
+            7z e -y "$zip_file" -o"$out_dir" -x'!*.img*' -x'!*.bin' -x'!*.dat*' -x'!*.br' -x'!*.zst' >/dev/null 2>&1 || true
+          }
+
           decrypt_openssl_image() {
             local enc_file="$1"
             echo "[INFO] Phát hiện OpenSSL Salted__ trên $(basename "$enc_file"), đang tự dò key..."
@@ -286,21 +326,26 @@ jobs:
             if [ -n "$elf_bin" ]; then
               echo "[INFO] Đang chạy probe LD_PRELOAD trên $(basename "$elf_bin")..."
               rm -rf /tmp/probe_rom
-              mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/bin
+              mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/images /tmp/probe_rom/bin
+              cp -f /tmp/rom_scripts/* /tmp/probe_rom/ 2>/dev/null || true
               cp -f "$elf_bin" /tmp/probe_rom/installer.bin
               chmod +x /tmp/probe_rom/installer.bin
 
               head -c 65536 "$enc_file" > /tmp/probe_rom/firmware-update/custom.img
+              cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/images/custom.img
               cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/custom.img
 
               printf '#!/bin/sh\necho "12345678\tfastboot"\nexit 0\n' > /tmp/probe_rom/bin/fastboot
               printf '#!/bin/sh\nexit 0\n' > /tmp/probe_rom/bin/adb
               chmod +x /tmp/probe_rom/bin/fastboot /tmp/probe_rom/bin/adb
 
-              (
-                cd /tmp/probe_rom
-                printf "2\n1\ny\n\n\n\n" | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so ./installer.bin || true
-              )
+              for ans in "2\ny\ny\n\n\n" "1\ny\ny\n\n\n" "y\n2\ny\n\n\n" "y\n1\ny\n\n\n"; do
+                (
+                  cd /tmp/probe_rom
+                  printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so ./installer.bin || true
+                )
+                [ -f /tmp/found_key.env ] && break
+              done
               rm -rf /tmp/probe_rom
             fi
 
@@ -310,19 +355,30 @@ jobs:
             fi
 
             source /tmp/found_key.env
+            local dec_ok=false
+
             if [ -n "$FOUND_PASS" ] && [ -n "$FOUND_ITER" ]; then
-              echo "[SUCCESS] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
-              openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec"
-            elif [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
-              echo "[SUCCESS] Giải mã bằng AES-256-CBC Key/IV trực tiếp..."
-              tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec"
-            else
-              echo "[ERROR] Dữ liệu key bắt được không đầy đủ!"
+              echo "[INFO] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
+              if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec"; then
+                dec_ok=true
+              fi
+            fi
+
+            if [ "$dec_ok" = false ] && [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
+              echo "[INFO] Giải mã bằng AES-256-CBC Key/IV trực tiếp..."
+              if tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec"; then
+                dec_ok=true
+              fi
+            fi
+
+            if [ "$dec_ok" = false ] || [ ! -s "${enc_file}.dec" ]; then
+              echo "[ERROR] Giải mã OpenSSL thất bại!"
               exit 1
             fi
 
             rm -f "$enc_file"
             mv -f "${enc_file}.dec" "$enc_file"
+            echo "[SUCCESS] Giải mã hoàn tất: $(basename "$enc_file") ($(du -h "$enc_file" | cut -f1))"
           }
 
           process_super_image() {
@@ -537,7 +593,7 @@ jobs:
               echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
               tar -xzf "$baserom" -C build/baserom/
               rm -f "$baserom"
-              find build/baserom/ -maxdepth 2 -name "*.sh" -exec cp -f {} /tmp/rom_scripts/ \; 2>/dev/null || true
+              find build/baserom/ -maxdepth 2 -type f ! -name "*.img*" ! -name "*.bin" -exec cp -f {} /tmp/rom_scripts/ \; 2>/dev/null || true
               super_img=$(find build/baserom/ -type f \( -name "super.img" -o -name "super.img.zst" -o -name "custom.img" -o -name "custom.img.zst" \) | head -n 1)
               if [ -n "$super_img" ]; then
                   process_super_image "$super_img" "build/baserom/images"
@@ -592,7 +648,7 @@ jobs:
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img\.zst$"; then
                   echo "[INFO] Extracting custom.img.zst..."
                   extract_from_zip "$baserom" "custom.img.zst" "build/baserom"
-                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
+                  extract_scripts_from_zip "$baserom" "/tmp/rom_scripts"
                   rm -f "$baserom"
                   zstd -d -f --rm build/baserom/custom.img.zst -o build/baserom/custom.img
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
@@ -600,14 +656,14 @@ jobs:
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img$"; then
                   echo "[INFO] Extracting custom.img..."
                   extract_from_zip "$baserom" "custom.img" "build/baserom"
-                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
+                  extract_scripts_from_zip "$baserom" "/tmp/rom_scripts"
                   rm -f "$baserom"
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
 
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img\."; then
                   echo "[INFO] Extracting split custom.img.*..."
                   unzip -o -j "$baserom" "*custom.img.*" -d build/baserom || 7z e -y "$baserom" "*custom.img.*" -r -obuild/baserom
-                  extract_from_zip "$baserom" "*.sh" "/tmp/rom_scripts" || true
+                  extract_scripts_from_zip "$baserom" "/tmp/rom_scripts"
                   rm -f "$baserom"
                   /usr/bin/simg2img build/baserom/*custom.img.* build/baserom/custom.img
                   rm -f build/baserom/*custom.img.*
@@ -620,7 +676,7 @@ jobs:
               fi
           fi
 
-          rm -rf /tmp/rom_scripts/
+          rm -rf /tmp/rom_scripts/ /tmp/found_key.env
           find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "vendor.img" -delete
 
           # 3. Bung các phân vùng cần thiết
