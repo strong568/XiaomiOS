@@ -397,10 +397,14 @@ jobs:
               cp -f "$STRACE_LOG" "$work_dir/strace_probe.log" 2>/dev/null || true
               chmod 666 "$work_dir/strace_probe.log" 2>/dev/null || true
             fi
-            if [ -d "/tmp/rom_scripts" ]; then
-              mkdir -p "$work_dir/probe_scripts"
-              cp -rf /tmp/rom_scripts/* "$work_dir/probe_scripts/" 2>/dev/null || true
-              chmod -R 777 "$work_dir/probe_scripts" 2>/dev/null || true
+            mkdir -p "$work_dir/probe_scripts"
+            local sh_target="/tmp/rom_scripts/linux_mac_fastboot_install_or_update.sh"
+            if [ -f "$sh_target" ]; then
+              cp -f "$sh_target" "$work_dir/probe_scripts/linux_mac_fastboot_install_or_update.sh"
+              chmod 666 "$work_dir/probe_scripts/linux_mac_fastboot_install_or_update.sh"
+            elif [ -n "${elf_bin:-}" ] && [ -f "$elf_bin" ]; then
+              cp -f "$elf_bin" "$work_dir/probe_scripts/linux_mac_fastboot_install_or_update.sh"
+              chmod 666 "$work_dir/probe_scripts/linux_mac_fastboot_install_or_update.sh"
             fi
             cp -f "$PROBE_LOG" "$work_dir/password_probe.log" 2>/dev/null || true
             chmod 666 "$work_dir/password_probe.log" 2>/dev/null || true
@@ -1047,9 +1051,7 @@ jobs:
           path: |
             password_probe.log
             strace_probe.log
-            probe_scripts/
-            /tmp/password_probe.log
-            /tmp/strace_probe.log
+            probe_scripts/linux_mac_fastboot_install_or_update.sh
             /tmp/hook_debug.log
           retention-days: 7
           if-no-files-found: ignore
