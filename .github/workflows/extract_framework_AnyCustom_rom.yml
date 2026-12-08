@@ -695,6 +695,7 @@ jobs:
             local url_clean="${url%%\?*}"
             local url_fname
             url_fname=$(basename "$url_clean")
+            url_fname="${url_fname// /_}"
             local out_opt=()
             if [[ "$url_fname" =~ \.(zip|tgz|tar\.gz|bin|img|zst)$ ]]; then
               out_opt=(-o "$url_fname")
@@ -775,12 +776,7 @@ jobs:
               aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$sf_url" -d "$work_dir"
 
             else
-              if [ -f "$work_dir/bin/ddevice/getROM.sh" ]; then
-                sed "/# ==================== NHẬN DIỆN OS ====================/,\$d" "$work_dir/bin/ddevice/getROM.sh" > /tmp/download_only.sh
-                source /tmp/download_only.sh "$url" || aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "${out_opt[@]}" "$url" -d "$work_dir"
-              else
-                aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "${out_opt[@]}" "$url" -d "$work_dir"
-              fi
+              aria2c -x 16 -s 16 -k 1M -U "Mozilla/5.0" "${out_opt[@]}" "$url" -d "$work_dir"
             fi
           }
 
@@ -802,9 +798,7 @@ jobs:
             fi
           done
 
-          if [[ -z "${baserom:-}" ]] || [[ ! -f "${baserom:-}" ]]; then
-              baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.zst" -o -iname "*.html" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
-          fi
+          baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.zst" -o -iname "*.html" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
 
           if [[ ! -f "$baserom" ]] || head -c 512 "$baserom" | grep -qiE "<!DOCTYPE html|<html"; then
               echo "[ERROR] File tải về bị Google Drive chặn quota IP server (trả về trang HTML thay vì file ROM)."
