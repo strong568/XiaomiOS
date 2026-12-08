@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       input_url:
-        description: 'Link tải ROM (Direct link / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge...)'
+        description: 'Link tải ROM (Direct link / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge / HuggingFace...)'
         required: true
       rom_title:
         description: 'Tên/Mã bản ROM (VD: Munch_kiproject-HOS4-port_OS4.0.2.0.XPKMIXM_encrypt_ki-ker_v2_20261116)'
@@ -173,6 +173,7 @@ jobs:
           export PATH="/usr/local/bin:$HOME/.local/bin:$work_dir/bin/$(uname)/$(uname -m)/:$PATH"
           export LD_LIBRARY_PATH="$work_dir/bin/$(uname)/$(uname -m)/lib:$work_dir/bin/$(uname)/$(uname -m)/:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
           source "$work_dir/functions.sh"
+          baserom=""
 
           extract_from_zip() {
             local zip_file="$1"
@@ -276,7 +277,6 @@ jobs:
                   if [ -n "$file_id" ]; then
                     echo "[INFO] Tải trực tiếp 16 luồng qua drive.usercontent + aria2c (ID: $file_id)..."
                     local base_gd="https://drive.usercontent.google.com/download?id=${file_id}&export=download&confirm=t"
-                    # Chỉ đọc tối đa 64KB đầu tiên để lấy uuid (tránh curl tải nhầm cả file ROM vào RAM)
                     local head_chunk=$(curl -sL -c /tmp/gd_cookies.txt -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" "$base_gd" | head -c 65536 | tr -d '\0')
                     local uuid_val=$(echo "$head_chunk" | grep -oE 'name="uuid" value="[^"]+"' | head -n 1 | cut -d'"' -f4)
                     local dl_url="$base_gd"
@@ -287,6 +287,19 @@ jobs:
                   fi
                 fi
               fi
+
+            elif [[ "$url" =~ huggingface\.co ]]; then
+              echo "[INFO] Nhận diện link Hugging Face..."
+              local hf_url="${url/\/blob\///resolve/}"
+              local raw_name=$(basename "${hf_url%%\?*}")
+              local clean_name=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.unquote(sys.argv[1]))' "$raw_name")
+              [ -z "$clean_name" ] && clean_name="hf_rom.zip"
+
+              aria2c -x 16 -s 16 -k 1M --file-allocation=none \
+                -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                "$hf_url" -d "$work_dir" -o "$clean_name"
+
+              baserom="$work_dir/$clean_name"
 
             elif [[ "$url" =~ pixeldrain\.com/(u|l)/([a-zA-Z0-9]+) ]]; then
               local type="${BASH_REMATCH[1]}"
@@ -327,14 +340,21 @@ jobs:
 
           download_universal_rom "$INPUT_URL"
 
-          if [[ ! -f "$baserom" ]]; then
+          if [[ -z "$baserom" || ! -f "$baserom" ]]; then
               baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.html" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
           fi
 
           if [[ ! -f "$baserom" ]] || head -c 512 "$baserom" | grep -qiE "<!DOCTYPE html|<html"; then
-              echo "[ERROR] File tải về bị Google Drive chặn quota IP server (trả về trang HTML thay vì file ROM)."
-              echo "[GỢI Ý] Hãy mở link trên Google Drive -> chọn 'Tạo bản sao' (Make a copy) về Drive của bạn -> chia sẻ công khai link bản sao đó và chạy lại!"
+              echo "[ERROR] File tải về không hợp lệ hoặc bị trả về trang HTML (lỗi link/quota)."
+              echo "[GỢI Ý] Nếu dùng Google Drive hãy tạo bản sao về Drive của bạn; nếu dùng Hugging Face hãy kiểm tra link /resolve/main/ có tải trực tiếp được không."
               exit 1
+          fi
+
+          if file "$baserom" | grep -qiE "Zip archive|7-zip archive"; then
+              case "$baserom" in
+                *.zip|*.ZIP) ;;
+                *) mv -f "$baserom" "${baserom}.zip"; baserom="${baserom}.zip" ;;
+              esac
           fi
 
           echo "[INFO] File ROM đã tải: $baserom ($(du -h "$baserom" | cut -f1))"
