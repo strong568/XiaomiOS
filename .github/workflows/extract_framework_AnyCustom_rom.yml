@@ -426,6 +426,40 @@ jobs:
             return 1
           }
 
+          try_openssl_modes_on_sample() {
+            local sample_enc="$1"
+            local sample_dec="$2"
+            local pw="$3"
+
+            for md in sha256 sha512; do
+              for it in 10000 100000 250000 600000 1000 1; do
+                rm -f "$sample_dec"
+                if openssl enc -d -aes-256-cbc -pbkdf2 -md "$md" -iter "$it" -pass "pass:$pw" -in "$sample_enc" -out "$sample_dec" 2>/dev/null; then
+                  if verify_decrypted_sample "$sample_dec"; then
+                    echo "FOUND_PASS='$pw'" > /tmp/found_key.env
+                    echo "FOUND_ITER='$it'" >> /tmp/found_key.env
+                    echo "FOUND_MODE='pbkdf2_${md}'" >> /tmp/found_key.env
+                    return 0
+                  fi
+                fi
+              done
+            done
+
+            for md in md5 sha256; do
+              rm -f "$sample_dec"
+              if openssl enc -d -aes-256-cbc -md "$md" -pass "pass:$pw" -in "$sample_enc" -out "$sample_dec" 2>/dev/null; then
+                if verify_decrypted_sample "$sample_dec"; then
+                  echo "FOUND_PASS='$pw'" > /tmp/found_key.env
+                  echo "FOUND_ITER='1'" >> /tmp/found_key.env
+                  echo "FOUND_MODE='legacy_${md}'" >> /tmp/found_key.env
+                  return 0
+                fi
+              fi
+            done
+
+            return 1
+          }
+
           try_brute_candidates_on_sample() {
             local sample_enc="$1"
             local elf_bin="$2"
@@ -434,9 +468,10 @@ jobs:
             rm -f "$cand_file"
 
             {
-              [ -n "$elf_bin" ] && strings -n 4 "$elf_bin" 2>/dev/null || true
-              [ -d "/tmp/rom_scripts" ] && grep -hEao '[A-Za-z0-9_@./#&+-]{4,64}' /tmp/rom_scripts/* 2>/dev/null || true
-            } | grep -E '(pass|pwd|key|secret|enc|crypt|salt|iter|elite|rom|peridot|xiaomi|os4|custom|unlock|flash)' -i | head -n 200 > "$cand_file" || true
+              [ -d "/tmp/rom_scripts" ] && grep -hEao '[A-Za-z0-9_@./#&+-]{3,64}' /tmp/rom_scripts/* 2>/dev/null || true
+              [ -n "$elf_bin" ] && strings -n 3 "$elf_bin" 2>/dev/null | grep -vE '^(__|traceiter|__tracepoint|__ksymtab|__kcrctab)' || true
+            } | grep -E '(pass|pwd|key|secret|enc|crypt|salt|iter|elite|rom|peridot|xiaomi|os4|custom|unlock|flash|openssl)' -i \
+              | awk '!seen[$0]++' | head -n 500 > "$cand_file" || true
 
             local cand_count
             cand_count=$(wc -l < "$cand_file" 2>/dev/null || echo 0)
@@ -446,19 +481,12 @@ jobs:
             while IFS= read -r pw; do
               [ -z "$pw" ] && continue
               idx=$((idx + 1))
-              echo "[PROBE-LOG] Trying candidate #$idx: '$pw'" >> "$PROBE_LOG"
-              for it in 10000 100000 250000 600000 1000 1; do
-                rm -f "$sample_dec"
-                if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$it" -pass "pass:$pw" -in "$sample_enc" -out "$sample_dec" 2>/dev/null; then
-                  if verify_decrypted_sample "$sample_dec"; then
-                    echo "[PROBE-LOG] MATCHED candidate #$idx pass='$pw' iter=$it" >> "$PROBE_LOG"
-                    echo "FOUND_PASS='$pw'" > /tmp/found_key.env
-                    echo "FOUND_ITER='$it'" >> /tmp/found_key.env
-                    rm -f "$sample_dec" "$cand_file"
-                    return 0
-                  fi
-                fi
-              done
+              [ $((idx % 25)) -eq 1 ] && echo "[PROBE-LOG] Progress: candidate #$idx/$cand_count ('${pw:0:32}')" >> "$PROBE_LOG"
+              if try_openssl_modes_on_sample "$sample_enc" "$sample_dec" "$pw"; then
+                echo "[PROBE-LOG] MATCHED candidate #$idx pass='$pw'" >> "$PROBE_LOG"
+                rm -f "$sample_dec" "$cand_file"
+                return 0
+              fi
             done < "$cand_file"
 
             echo "[PROBE-LOG] Exhausted $idx candidates without valid sample header." >> "$PROBE_LOG"
@@ -523,7 +551,8 @@ jobs:
                 if [ -n "$ld_bin" ]; then
                   (
                     cd /tmp/probe_rom
-                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 12s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin >> "$PROBE_LOG" 2>&1 || true
+                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 12s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin > /tmp/probe_out.txt 2>&1 || true
+                    tail -n 25 /tmp/probe_out.txt >> "$PROBE_LOG" 2>/dev/null || true
                   )
                 fi
                 [ -f /tmp/found_key.env ] && break
@@ -531,11 +560,14 @@ jobs:
                 if [ -x /tmp/elf_map_run ]; then
                   (
                     cd /tmp/probe_rom
-                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin >> "$PROBE_LOG" 2>&1 || true
+                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin > /tmp/probe_out.txt 2>&1 || true
+                    tail -n 25 /tmp/probe_out.txt >> "$PROBE_LOG" 2>/dev/null || true
                   )
                 fi
                 [ -f /tmp/found_key.env ] && break
               done
+
+              rm -f /tmp/probe_out.txt
 
               if [ ! -f /tmp/found_key.env ]; then
                 echo "[INFO] Hook động chưa bắt được key, đang thử quét candidate từ script/binary trên mẫu 64KB..."
@@ -558,13 +590,27 @@ jobs:
             cat /tmp/found_key.env >> "$PROBE_LOG"
             source /tmp/found_key.env
             local dec_ok=false
+            local mode="${FOUND_MODE:-pbkdf2_sha256}"
 
-            if [ -n "$FOUND_PASS" ] && [ -n "$FOUND_ITER" ]; then
-              echo "[INFO] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
-              echo "[PROBE-LOG] Decrypting with PBKDF2 iter=$FOUND_ITER..." >> "$PROBE_LOG"
-              if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec" >> "$PROBE_LOG" 2>&1; then
-                dec_ok=true
-              fi
+            if [ -n "$FOUND_PASS" ]; then
+              echo "[PROBE-LOG] Decrypting with mode=$mode iter=${FOUND_ITER:-1}..." >> "$PROBE_LOG"
+              case "$mode" in
+                pbkdf2_sha256|pbkdf2_sha512)
+                  local md_name="${mode#pbkdf2_}"
+                  local it_val="${FOUND_ITER:-10000}"
+                  echo "[INFO] Giải mã bằng OpenSSL PBKDF2 ($md_name, iter=$it_val)..."
+                  if openssl enc -d -aes-256-cbc -pbkdf2 -md "$md_name" -iter "$it_val" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec" >> "$PROBE_LOG" 2>&1; then
+                    dec_ok=true
+                  fi
+                  ;;
+                legacy_md5|legacy_sha256)
+                  local md_name="${mode#legacy_}"
+                  echo "[INFO] Giải mã bằng OpenSSL EVP_BytesToKey ($md_name)..."
+                  if openssl enc -d -aes-256-cbc -md "$md_name" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec" >> "$PROBE_LOG" 2>&1; then
+                    dec_ok=true
+                  fi
+                  ;;
+              esac
             fi
 
             if [ "$dec_ok" = false ] && [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
