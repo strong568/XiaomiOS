@@ -77,7 +77,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xmlstarlet aapt zipalign p7zip-full libarchive-tools \
             erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
-            zstd lz4 brotli file android-sdk-libsparse-utils curl jq
+            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq
 
           sudo rm -f /usr/local/sbin/update-initramfs
           pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
@@ -191,37 +191,82 @@ jobs:
             local img_file="$1"
             local out_dir="$2"
 
-            # Tự động nhận diện định dạng nén qua magic bytes (kể cả khi bị cắt đuôi .zst/.lz4/.gz)
-            local magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
-            if [[ "$magic_hex" == "28b52ffd" ]]; then
-              echo "[INFO] Phát hiện nén Zstd (magic 28b52ffd) trên $(basename "$img_file"), đang giải nén..."
-              mv -f "$img_file" "${img_file}.zst"
-              zstd -d -f --rm "${img_file}.zst" -o "$img_file"
-            elif [[ "$magic_hex" == "04224d18" ]]; then
-              echo "[INFO] Phát hiện nén LZ4 (magic 04224d18) trên $(basename "$img_file"), đang giải nén..."
-              mv -f "$img_file" "${img_file}.lz4"
-              lz4 -d -f --rm "${img_file}.lz4" "$img_file"
-            elif [[ "$magic_hex" == "1f8b"* ]]; then
-              echo "[INFO] Phát hiện nén Gzip (magic 1f8b) trên $(basename "$img_file"), đang giải nén..."
-              mv -f "$img_file" "${img_file}.gz"
-              gzip -df "$img_file.gz"
-            fi
+            # Bóc tối đa 3 lớp nén/archive (Zstd chuẩn & skippable frame, LZ4, XZ, Gzip, Tar/7z/Zip, Sparse)
+            for layer in 1 2 3; do
+              local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
+              local file_desc=$(file -b "$img_file" 2>/dev/null || true)
+              echo "[INFO] [Layer $layer] $(basename "$img_file"): size=$(stat -c%s "$img_file") | magic=${magic_hex:0:16} | type=$file_desc"
 
-            magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
-            if [[ "$magic_hex" == "3aff26ed" ]] || file "$img_file" | grep -q "Android sparse image"; then
-              echo "[INFO] Converting sparse image to raw..."
-              /usr/bin/simg2img "$img_file" "${img_file}.raw"
-              rm -f "$img_file"
-              mv -f "${img_file}.raw" "$img_file"
-            fi
+              if [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+                echo "[INFO] Giải nén Zstd trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.zst"
+                zstd -d -f --rm "${img_file}.zst" -o "$img_file"
 
-            local lp_offset=$(python3 -c 'import sys; data=open(sys.argv[1],"rb").read(16777216); offsets=[data.find(s) for s in (b"gDla",b"alDg") if data.find(s)!=-1]; print(min(offsets) if offsets else -1)' "$img_file")
+              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+                echo "[INFO] Giải nén LZ4 trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.lz4"
+                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
+
+              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                echo "[INFO] Giải nén XZ trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.xz"
+                xz -d -f "${img_file}.xz"
+
+              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                echo "[INFO] Giải nén Gzip trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.gz"
+                gzip -df "${img_file}.gz"
+
+              elif [[ "$magic_hex" == 3aff26ed* ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                echo "[INFO] Converting Android sparse image to raw..."
+                /usr/bin/simg2img "$img_file" "${img_file}.raw"
+                rm -f "$img_file"
+                mv -f "${img_file}.raw" "$img_file"
+
+              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "tar archive|7-zip archive|Zip archive"; then
+                echo "[INFO] $(basename "$img_file") là file archive ($file_desc), đang giải nén nội dung..."
+                local arc_dir="${img_file}_extracted"
+                rm -rf "$arc_dir"
+                mkdir -p "$arc_dir"
+                7z x -y "$img_file" -o"$arc_dir" >/dev/null
+                rm -f "$img_file"
+
+                local inner_super=$(find "$arc_dir" -type f \( -name "super.img" -o -name "super.img.zst" -o -name "custom.img" -o -name "custom.img.zst" \) | head -n 1)
+                if [ -n "$inner_super" ]; then
+                  mv -f "$inner_super" "$img_file"
+                  rm -rf "$arc_dir"
+                  continue
+                fi
+
+                local found_part=false
+                for p in system system_ext product vendor; do
+                  local p_file=$(find "$arc_dir" -type f \( -name "${p}.img" -o -name "${p}_a.img" \) | head -n 1)
+                  if [ -n "$p_file" ]; then
+                    mv -f "$p_file" "$out_dir/${p}.img"
+                    found_part=true
+                  fi
+                done
+                rm -rf "$arc_dir"
+                if [ "$found_part" = true ]; then
+                  return 0
+                fi
+                echo "[ERROR] Không tìm thấy phân vùng hợp lệ bên trong archive!"
+                exit 1
+
+              else
+                break
+              fi
+            done
+
+            # Quét LP_METADATA_GEOMETRY_MAGIC trong 64MB đầu tiên
+            local lp_offset=$(python3 -c 'import sys; data=open(sys.argv[1],"rb").read(67108864); offsets=[data.find(s) for s in (b"gDla",b"alDg") if data.find(s)!=-1]; print(min(offsets) if offsets else -1)' "$img_file")
             if [ "$lp_offset" -gt 4096 ]; then
               local skip_bytes=$((lp_offset - 4096))
               dd if="$img_file" of="${img_file}.fixed" bs=4096 skip=$((skip_bytes / 4096)) status=none
               rm -f "$img_file"
               mv -f "${img_file}.fixed" "$img_file"
             elif [ "$lp_offset" -eq -1 ]; then
+              echo "[INFO] Không thấy metadata super, xử lý như phân vùng đơn system.img..."
               mv -f "$img_file" "$out_dir/system.img"
               return 0
             fi
@@ -410,7 +455,7 @@ jobs:
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
 
               elif echo "$zip_list" | grep -qE "(^|/)custom\.img$"; then
-                  echo "[INFO] Extracting custom.img (raw/sparse/zstd-stripped)..."
+                  echo "[INFO] Extracting custom.img..."
                   extract_from_zip "$baserom" "custom.img" "build/baserom"
                   rm -f "$baserom"
                   process_super_image "build/baserom/custom.img" "build/baserom/images"
@@ -438,10 +483,12 @@ jobs:
               bak_path="${img_path}.bak"
               if [ -f "$img_path" ]; then
                   echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1))..."
-                  ln -f "$img_path" "$bak_path"
+                  cp -f --reflink=auto "$img_path" "$bak_path"
                   if ! ( extract_partition "$img_path" "$work_dir/build/baserom/images" ); then
                       echo "[WARNING] extract_partition failed for ${part}.img, restoring backup and trying fallback..."
-                      mv -f "$bak_path" "$img_path"
+                      if [ -f "$bak_path" ] && ! [ "$bak_path" -ef "$img_path" ]; then
+                          mv -f "$bak_path" "$img_path"
+                      fi
                       file "$img_path" || true
                       rm -rf "$work_dir/build/baserom/images/${part}"
                       mkdir -p /mnt/rom_part
