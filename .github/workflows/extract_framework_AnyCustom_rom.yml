@@ -76,7 +76,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             xmlstarlet aapt zipalign p7zip-full libarchive-tools \
             erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
-            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq gcc openssl
+            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq gcc openssl binutils
           sudo apt-get clean
 
           sudo rm -f /usr/local/sbin/update-initramfs
@@ -96,6 +96,13 @@ jobs:
           #include <dlfcn.h>
           #include <sys/statvfs.h>
 
+          static void log_dbg(const char *msg) {
+              FILE *f = fopen("/tmp/hook_debug.log", "a");
+              if (!f) return;
+              fprintf(f, "%s\n", msg);
+              fclose(f);
+          }
+
           static void save_kv(const char *k, const char *v) {
               FILE *f = fopen("/tmp/found_key.env", "a");
               if (!f) return;
@@ -110,10 +117,13 @@ jobs:
 
           static void dump_key_iv_and_exit(const unsigned char *key, const unsigned char *iv) {
               char khex[65] = {0}, ivhex[33] = {0};
-              for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key[i]);
-              for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv[i]);
+              for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key ? key[i] : 0);
+              for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv ? iv[i] : 0);
               printf("\n[FOUND AES KEY] key=%s | iv=%s\n", khex, ivhex);
               fflush(stdout);
+              char dbg[256];
+              snprintf(dbg, sizeof(dbg), "[FOUND AES KEY] key=%s | iv=%s", khex, ivhex);
+              log_dbg(dbg);
               save_kv("FOUND_KEY_HEX", khex);
               save_kv("FOUND_IV_HEX", ivhex);
               _exit(0);
@@ -146,6 +156,9 @@ jobs:
 
               printf("\n[FOUND PASSWORD] len=%zu | pass='%s' | iter=%d | keylen=%d\n", real_len, buf, iter, keylen);
               fflush(stdout);
+              char dbg[1200];
+              snprintf(dbg, sizeof(dbg), "[FOUND PASSWORD] len=%zu | pass='%s' | iter=%d | keylen=%d", real_len, buf, iter, keylen);
+              log_dbg(dbg);
 
               char iter_str[32];
               snprintf(iter_str, sizeof(iter_str), "%d", iter);
@@ -159,7 +172,7 @@ jobs:
 
           int EVP_DecryptInit_ex(void *ctx, const void *type, void *impl,
                                  const unsigned char *key, const unsigned char *iv) {
-              if (key && iv) {
+              if (key) {
                   dump_key_iv_and_exit(key, iv);
               }
               int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *);
@@ -169,7 +182,7 @@ jobs:
 
           int EVP_CipherInit_ex(void *ctx, const void *type, void *impl,
                                 const unsigned char *key, const unsigned char *iv, int enc) {
-              if (enc == 0 && key && iv) {
+              if (enc == 0 && key) {
                   dump_key_iv_and_exit(key, iv);
               }
               int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *, int);
@@ -178,7 +191,7 @@ jobs:
           }
 
           FILE *popen(const char *command, const char *type) {
-              if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+              if (command && (strstr(command, "fastboot") || strstr(command, "adb") || strstr(command, "zenity"))) {
                   FILE *f = tmpfile();
                   if (f && strstr(command, "devices")) {
                       fputs("12345678\tfastboot\n", f);
@@ -192,6 +205,11 @@ jobs:
 
           int system(const char *command) {
               if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+                  return 0;
+              }
+              if (command && strstr(command, "zenity")) {
+                  printf("\n");
+                  fflush(stdout);
                   return 0;
               }
               int (*orig)(const char *) = dlsym(RTLD_NEXT, "system");
@@ -346,7 +364,22 @@ jobs:
           work_dir=$(pwd)
           export PATH="/usr/local/bin:$HOME/.local/bin:$work_dir/bin/$(uname)/$(uname -m)/:$PATH"
           export LD_LIBRARY_PATH="$work_dir/bin/$(uname)/$(uname -m)/lib:$work_dir/bin/$(uname)/$(uname -m)/:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
-          source "$work_dir/functions.sh"
+          [ -f "$work_dir/functions.sh" ] && source "$work_dir/functions.sh"
+
+          PROBE_LOG="/tmp/password_probe.log"
+          HOOK_LOG="/tmp/hook_debug.log"
+          rm -f "$PROBE_LOG" "$HOOK_LOG" /tmp/found_key.env
+          touch "$PROBE_LOG" "$HOOK_LOG"
+          echo "PROBE_FAILED=false" >> "$GH_ENV"
+
+          mark_probe_failed() {
+            local reason="$1"
+            echo "[PROBE-LOG] FAILURE: $reason" >> "$PROBE_LOG"
+            [ -s "$HOOK_LOG" ] && { echo "--- hook_debug.log ---" >> "$PROBE_LOG"; cat "$HOOK_LOG" >> "$PROBE_LOG"; }
+            cp -f "$PROBE_LOG" "$work_dir/password_probe.log" 2>/dev/null || true
+            chmod 666 "$work_dir/password_probe.log" 2>/dev/null || true
+            echo "PROBE_FAILED=true" >> "$GH_ENV"
+          }
 
           extract_from_zip() {
             local zip_file="$1"
@@ -379,14 +412,69 @@ jobs:
             return 1
           }
 
+          verify_decrypted_sample() {
+            local sample_dec="$1"
+            [ -s "$sample_dec" ] || return 1
+            local hex_head
+            hex_head=$(head -c 16 "$sample_dec" | od -An -tx1 | tr -d ' \n')
+            local desc
+            desc=$(file -b "$sample_dec" 2>/dev/null || true)
+            if [[ "$hex_head" =~ ^(28b52ffd|04224d18|02214c18|fd377a585a00|1f8b|3aff26ed|377abcaf271c|504b0304) ]] || \
+               echo "$desc" | grep -qiE "Zstandard|LZ4|XZ compressed|gzip|Android sparse|tar archive|7-zip|Zip archive|filesystem|ext[234]|erofs|f2fs"; then
+              return 0
+            fi
+            return 1
+          }
+
+          try_brute_candidates_on_sample() {
+            local sample_enc="$1"
+            local elf_bin="$2"
+            local sample_dec="/tmp/sample_dec.bin"
+            local cand_file="/tmp/key_candidates.txt"
+            rm -f "$cand_file"
+
+            {
+              [ -n "$elf_bin" ] && strings -n 4 "$elf_bin" 2>/dev/null || true
+              [ -d "/tmp/rom_scripts" ] && grep -hEao '[A-Za-z0-9_@./#&+-]{4,64}' /tmp/rom_scripts/* 2>/dev/null || true
+            } | grep -E '(pass|pwd|key|secret|enc|crypt|salt|iter|elite|rom|peridot|xiaomi|os4|custom|unlock|flash)' -i | head -n 200 > "$cand_file" || true
+
+            local cand_count
+            cand_count=$(wc -l < "$cand_file" 2>/dev/null || echo 0)
+            echo "[PROBE-LOG] Candidate count: $cand_count" >> "$PROBE_LOG"
+
+            local idx=0
+            while IFS= read -r pw; do
+              [ -z "$pw" ] && continue
+              idx=$((idx + 1))
+              echo "[PROBE-LOG] Trying candidate #$idx: '$pw'" >> "$PROBE_LOG"
+              for it in 10000 100000 250000 600000 1000 1; do
+                rm -f "$sample_dec"
+                if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$it" -pass "pass:$pw" -in "$sample_enc" -out "$sample_dec" 2>/dev/null; then
+                  if verify_decrypted_sample "$sample_dec"; then
+                    echo "[PROBE-LOG] MATCHED candidate #$idx pass='$pw' iter=$it" >> "$PROBE_LOG"
+                    echo "FOUND_PASS='$pw'" > /tmp/found_key.env
+                    echo "FOUND_ITER='$it'" >> /tmp/found_key.env
+                    rm -f "$sample_dec" "$cand_file"
+                    return 0
+                  fi
+                fi
+              done
+            done < "$cand_file"
+
+            echo "[PROBE-LOG] Exhausted $idx candidates without valid sample header." >> "$PROBE_LOG"
+            rm -f "$sample_dec" "$cand_file"
+            return 1
+          }
+
           decrypt_openssl_image() {
             local enc_file="$1"
             echo "[INFO] Phát hiện OpenSSL Salted__ trên $(basename "$enc_file"), đang tự dò key..."
+            echo "=== Password/Key Probe Start: $(date -u '+%Y-%m-%d %H:%M:%S UTC') | file=$(basename "$enc_file") ===" >> "$PROBE_LOG"
             rm -f /tmp/found_key.env
 
             local elf_bin=""
             if [ -d "/tmp/rom_scripts" ]; then
-              for cand in /tmp/rom_scripts/*linux* /tmp/rom_scripts/*; do
+              for cand in /tmp/rom_scripts/*linux* /tmp/rom_scripts/*install* /tmp/rom_scripts/*; do
                 if [ -f "$cand" ] && [ "$(head -c 4 "$cand" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
                   elf_bin="$cand"
                   break
@@ -396,6 +484,7 @@ jobs:
 
             if [ -n "$elf_bin" ]; then
               echo "[INFO] Đang chạy probe trên $(basename "$elf_bin") (file: $(file -b "$elf_bin" 2>/dev/null || true))..."
+              echo "[PROBE-LOG] ELF target: $elf_bin ($(file -b "$elf_bin" 2>/dev/null || true))" >> "$PROBE_LOG"
               rm -rf /tmp/probe_rom
               mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/images /tmp/probe_rom/bin
               cp -f /tmp/rom_scripts/* /tmp/probe_rom/ 2>/dev/null || true
@@ -406,18 +495,35 @@ jobs:
               cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/images/custom.img
               cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/custom.img
 
+              for gui_tool in zenity kdialog whiptail dialog yad; do
+                printf '#!/bin/sh\necho ""\nexit 0\n' > "/tmp/probe_rom/bin/${gui_tool}"
+                chmod +x "/tmp/probe_rom/bin/${gui_tool}"
+              done
               printf '#!/bin/sh\necho "12345678\tfastboot"\nexit 0\n' > /tmp/probe_rom/bin/fastboot
               printf '#!/bin/sh\nexit 0\n' > /tmp/probe_rom/bin/adb
               chmod +x /tmp/probe_rom/bin/fastboot /tmp/probe_rom/bin/adb
 
               local ld_bin
               ld_bin=$(find_ld_so || true)
+              echo "[PROBE-LOG] ld_bin=${ld_bin:-none}" >> "$PROBE_LOG"
 
-              for ans in "2\ny\ny\n\n\n" "1\ny\ny\n\n\n" "y\n2\ny\n\n\n" "y\n1\ny\n\n\n"; do
+              local ans_list=(
+                "2\ny\ny\n\n\n"
+                "1\ny\ny\n\n\n"
+                "y\n2\ny\n\n\n"
+                "y\n1\ny\n\n\n"
+                "1\n1\ny\n\n\n"
+                "2\n2\ny\n\n\n"
+              )
+
+              local attempt=0
+              for ans in "${ans_list[@]}"; do
+                attempt=$((attempt + 1))
+                echo "[PROBE-LOG] Attempt #$attempt with ans=$(printf '%q' "$ans")" >> "$PROBE_LOG"
                 if [ -n "$ld_bin" ]; then
                   (
                     cd /tmp/probe_rom
-                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin || true
+                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 12s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin >> "$PROBE_LOG" 2>&1 || true
                   )
                 fi
                 [ -f /tmp/found_key.env ] && break
@@ -425,43 +531,59 @@ jobs:
                 if [ -x /tmp/elf_map_run ]; then
                   (
                     cd /tmp/probe_rom
-                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin || true
+                    { printf "%b" "$ans"; yes "y" 2>/dev/null || true; } | timeout 10s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin >> "$PROBE_LOG" 2>&1 || true
                   )
                 fi
                 [ -f /tmp/found_key.env ] && break
               done
+
+              if [ ! -f /tmp/found_key.env ]; then
+                echo "[INFO] Hook động chưa bắt được key, đang thử quét candidate từ script/binary trên mẫu 64KB..."
+                echo "[PROBE-LOG] Hook did not capture key; running sample candidate scan..." >> "$PROBE_LOG"
+                try_brute_candidates_on_sample "/tmp/probe_rom/firmware-update/custom.img" "$elf_bin" || true
+              fi
+
               rm -rf /tmp/probe_rom
+            else
+              echo "[PROBE-LOG] No ELF installer binary found in /tmp/rom_scripts." >> "$PROBE_LOG"
             fi
 
             if [ ! -f /tmp/found_key.env ]; then
+              mark_probe_failed "Could not extract key/password from ROM installer."
               echo "[ERROR] Không thể trích xuất key/password từ bộ cài đặt ROM!"
               exit 1
             fi
 
+            echo "[PROBE-LOG] found_key.env contents:" >> "$PROBE_LOG"
+            cat /tmp/found_key.env >> "$PROBE_LOG"
             source /tmp/found_key.env
             local dec_ok=false
 
             if [ -n "$FOUND_PASS" ] && [ -n "$FOUND_ITER" ]; then
               echo "[INFO] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
-              if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec"; then
+              echo "[PROBE-LOG] Decrypting with PBKDF2 iter=$FOUND_ITER..." >> "$PROBE_LOG"
+              if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec" >> "$PROBE_LOG" 2>&1; then
                 dec_ok=true
               fi
             fi
 
             if [ "$dec_ok" = false ] && [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
               echo "[INFO] Giải mã bằng AES-256-CBC Key/IV trực tiếp..."
-              if tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec"; then
+              echo "[PROBE-LOG] Decrypting with raw AES-256-CBC key/iv..." >> "$PROBE_LOG"
+              if tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec" >> "$PROBE_LOG" 2>&1; then
                 dec_ok=true
               fi
             fi
 
             if [ "$dec_ok" = false ] || [ ! -s "${enc_file}.dec" ]; then
+              mark_probe_failed "OpenSSL decryption failed or produced empty output."
               echo "[ERROR] Giải mã OpenSSL thất bại!"
               exit 1
             fi
 
             rm -f "$enc_file"
             mv -f "${enc_file}.dec" "$enc_file"
+            echo "[PROBE-LOG] Decryption succeeded: $(basename "$enc_file") ($(du -h "$enc_file" | cut -f1))" >> "$PROBE_LOG"
             echo "[SUCCESS] Giải mã hoàn tất: $(basename "$enc_file") ($(du -h "$enc_file" | cut -f1))"
           }
 
@@ -656,7 +778,7 @@ jobs:
 
           download_universal_rom "$INPUT_URL"
 
-          if [[ ! -f "$baserom" ]]; then
+          if [[ -z "${baserom:-}" ]] || [[ ! -f "${baserom:-}" ]]; then
               baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.zst" -o -iname "*.html" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
           fi
 
@@ -798,10 +920,22 @@ jobs:
           done
           EOF
 
+      - name: Upload Password Probe Log (On Failure)
+        if: failure() || env.PROBE_FAILED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: password-probe-log
+          path: |
+            password_probe.log
+            /tmp/password_probe.log
+            /tmp/hook_debug.log
+          retention-days: 7
+          if-no-files-found: ignore
+
       - name: Extract Framework
         run: |
           sudo chmod +x frameworkExtract.sh
-          sudo env GITHUB_ENV="$GITHUB_ENV" GITHUB_OUTPUT="$GITHUB_OUTPUT" bash frameworkExtract.sh stock "${{ env.STOCK_BASEROM }}"
+          sudo env GITHUB_ENV="$GITHUB_ENV" GITHUB_OUTPUT="$GITHUB_OUTPUT" STOCK_BASEROM="${{ env.STOCK_BASEROM }}" bash frameworkExtract.sh stock "${{ env.STOCK_BASEROM }}"
 
       - name: Append Optional Files & Folders
         if: ${{ inputs.include_settings || inputs.include_powerkeeper || inputs.include_product_overlay || inputs.include_product_etc }}
