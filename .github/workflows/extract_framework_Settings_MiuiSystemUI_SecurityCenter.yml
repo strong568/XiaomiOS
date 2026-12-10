@@ -426,8 +426,14 @@ jobs:
                   echo "[INFO] Tìm thấy file super: $super_entry"
                   extract_from_zip "$baserom" "$(basename "$super_entry")" "build/baserom"
                   rm -f "$baserom"
-                  extracted_super=$(find build/baserom/ -type f \( -iname "super" -o -iname "super.*" \) | head -n 1)
-                  mv -f "$extracted_super" "build/baserom/super.img"
+                  extracted_super=$(find build/baserom/ -maxdepth 2 -type f \( -iname "super" -o -iname "super.*" \) ! -path "build/baserom/super.img" | head -n 1)
+                  if [ -n "$extracted_super" ]; then
+                    rm -f "build/baserom/super.img"
+                    mv -f "$extracted_super" "build/baserom/super.img"
+                  elif [ ! -f "build/baserom/super.img" ]; then
+                    echo "[ERROR] Không tìm thấy file super sau khi giải nén!"
+                    exit 1
+                  fi
                   process_super_image "build/baserom/super.img" "build/baserom/images"
 
               else
