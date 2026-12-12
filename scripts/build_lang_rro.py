@@ -3,9 +3,9 @@ import argparse
 import concurrent.futures
 import os
 import re
-import shutil
 import subprocess
 import tempfile
+import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -47,11 +47,38 @@ TARGET_XML_FILES = {"strings.xml", "plurals.xml", "arrays.xml"}
 # Tham chiếu tài nguyên nội bộ cần bỏ để aapt2 không báo lỗi unresolved reference
 UNSAFE_REF_RE = re.compile(r"^@(?!android:)[a-zA-Z0-9_.-]+/")
 
+# Khớp thư mục ngôn ngữ chuẩn ISO/BCP-47
+ALL_LANG_DIR_RE = re.compile(
+    r"^values-(?:([a-z]{2})(?:-r[A-Z]{2})?|(fil|ast|kab|mai|sat)(?:-r[A-Z]{2})?|b\+[a-z]{2,3}(?:\+[A-Za-z0-9]+)*)$"
+)
+
+CN_EN_DEFAULT_DIRS = {"values-zh-rCN", "values-en", "values-en-rUS"}
+
 
 def run_cmd(cmd, timeout=180):
     return subprocess.run(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout
     )
+
+
+def parse_langs(lang_arg: str):
+    cleaned = lang_arg.strip().lower()
+    if cleaned == "all":
+        return None
+    return [x.strip() for x in cleaned.split(",") if x.strip()]
+
+
+def is_target_lang_dir(dir_name: str, target_langs, keep_cn_en: bool) -> bool:
+    if target_langs is None:
+        if keep_cn_en and dir_name in CN_EN_DEFAULT_DIRS:
+            return False
+        return bool(ALL_LANG_DIR_RE.match(dir_name))
+    for lang in target_langs:
+        if re.match(rf"^values-{re.escape(lang)}(-r[A-Z]{{2}})?$", dir_name):
+            return True
+        if dir_name.startswith(f"values-b+{lang}+"):
+            return True
+    return False
 
 
 def find_system_apks(rom_dir: Path):
@@ -83,13 +110,16 @@ def get_package_name(aapt2: Path, apk_path: Path):
     return m.group(1) if m else None
 
 
-def has_language_config(aapt2: Path, apk_path: Path, lang: str) -> bool:
+def has_language_config(aapt2: Path, apk_path: Path, target_langs) -> bool:
     res = run_cmd([str(aapt2), "dump", "configurations", str(apk_path)], timeout=30)
     if res.returncode != 0:
         return False
-    pattern = re.compile(rf"(^|-){re.escape(lang)}(-|$)")
-    for line in res.stdout.splitlines():
-        if pattern.search(line.strip()):
+    lines = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+    if target_langs is None:
+        return any(re.search(r"(^|-)[a-z]{2}(-r[A-Z]{2})?($|-)", l) for l in lines)
+    for lang in target_langs:
+        pattern = re.compile(rf"(^|-){re.escape(lang)}(-|$)")
+        if any(pattern.search(l) for l in lines):
             return True
     return False
 
@@ -127,7 +157,6 @@ def sanitize_xml_file(src_xml: Path, dst_xml: Path) -> int:
         if tag == "string":
             if is_unsafe_text(child.text):
                 continue
-            # Đảm bảo không lỗi format nếu thiếu formatted="false"
             if child.text and "%" in child.text and "formatted" not in child.attrib:
                 child.set("formatted", "false")
             new_root.append(child)
@@ -135,8 +164,8 @@ def sanitize_xml_file(src_xml: Path, dst_xml: Path) -> int:
             valid_count += 1
 
         elif tag in ("plurals", "string-array", "array"):
-            has_bad = any(is_unsafe_text(item.text) for item in child.findall("item"))
-            if has_bad or len(child.findall("item")) == 0:
+            items = child.findall("item")
+            if len(items) == 0 or any(is_unsafe_text(item.text) for item in items):
                 continue
             new_root.append(child)
             seen_names.add((tag, name))
@@ -148,7 +177,23 @@ def sanitize_xml_file(src_xml: Path, dst_xml: Path) -> int:
     return valid_count
 
 
-def build_single_rro(apk_path: Path, lang: str, tools_dir: Path, out_dir: Path):
+def get_arsc_size(apk_path: Path) -> int:
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            info = zf.getinfo("resources.arsc")
+            return info.file_size
+    except Exception:
+        return 0
+
+
+def build_single_rro(
+    apk_path: Path,
+    target_langs,
+    lang_tag: str,
+    keep_cn_en: bool,
+    tools_dir: Path,
+    out_dir: Path,
+):
     aapt2 = tools_dir / "aapt2"
     zipalign = tools_dir / "zipalign"
     apksigner = tools_dir / "apksigner"
@@ -161,20 +206,22 @@ def build_single_rro(apk_path: Path, lang: str, tools_dir: Path, out_dir: Path):
         return ("skip", apk_path.name, "Không đọc được package name")
     if any(pkg.startswith(b) for b in BLACKLIST_PKGS):
         return ("skip", pkg, "Nằm trong danh sách loại trừ")
-    if not has_language_config(aapt2, apk_path, lang):
-        return ("skip", pkg, f"Không có cấu hình ngôn ngữ {lang}")
+    if not has_language_config(aapt2, apk_path, target_langs):
+        return ("skip", pkg, f"Không có cấu hình ngôn ngữ ({lang_tag})")
 
     safe_pkg = re.sub(r"[^a-zA-Z0-9_]", "_", pkg)
-    overlay_pkg = f"com.hyperos.cn2global.lang.{lang}.{safe_pkg}"
-    overlay_apk_name = f"Lang_{lang.upper()}_{safe_pkg}.apk"
+    overlay_pkg = f"com.hyperos.cn2global.lang.{lang_tag}.{safe_pkg}"
+    overlay_apk_name = f"Lang_{lang_tag.upper()}_{safe_pkg}.apk"
 
     with tempfile.TemporaryDirectory(prefix=f"rro_{safe_pkg}_") as tmp:
         tmp_path = Path(tmp)
         dec_dir = tmp_path / "decoded"
         rro_dir = tmp_path / "rro"
         rro_res = rro_dir / "res"
+        flat_dir = tmp_path / "flat"
+        flat_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali để chạy nhanh)
+        # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali)
         dec = run_cmd(
             ["java", "-jar", str(apktool_jar), "d", "--no-src", "-f", str(apk_path), "-o", str(dec_dir)],
             timeout=180,
@@ -182,32 +229,39 @@ def build_single_rro(apk_path: Path, lang: str, tools_dir: Path, out_dir: Path):
         if dec.returncode != 0:
             return ("fail", pkg, f"apktool lỗi: {dec.stderr.strip()[:120]}")
 
-        # 2. Tìm và lọc các thư mục values-{lang} (VD: values-vi, values-vi-rVN)
+        # 2. Tìm và lọc các thư mục values-* phù hợp
         res_dir = dec_dir / "res"
         if not res_dir.exists():
             return ("skip", pkg, "Không có thư mục res")
 
         total_items = 0
-        lang_dir_re = re.compile(rf"^values-{re.escape(lang)}(-r[A-Z]{{2}})?$")
+        matched_dirs = 0
         for vdir in res_dir.iterdir():
-            if not vdir.is_dir() or not lang_dir_re.match(vdir.name):
+            if not vdir.is_dir() or not is_target_lang_dir(vdir.name, target_langs, keep_cn_en):
                 continue
+            dir_items = 0
             for xml_name in TARGET_XML_FILES:
                 src_xml = vdir / xml_name
                 if src_xml.exists():
                     dst_xml = rro_res / vdir.name / xml_name
-                    total_items += sanitize_xml_file(src_xml, dst_xml)
+                    dir_items += sanitize_xml_file(src_xml, dst_xml)
+            if dir_items > 0:
+                matched_dirs += 1
+                total_items += dir_items
 
         if total_items == 0:
-            return ("skip", pkg, f"Không có chuỗi hợp lệ trong values-{lang}")
+            return ("skip", pkg, f"Không có chuỗi hợp lệ ({lang_tag})")
 
-        # 3. Sinh AndroidManifest.xml
+        # 3. Sinh AndroidManifest.xml (kèm uses-sdk minSdkVersion 24, targetSdkVersion 38)
         manifest_path = rro_dir / "AndroidManifest.xml"
         manifest_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{overlay_pkg}"
     android:versionCode="1"
     android:versionName="1.0">
+    <uses-sdk
+        android:minSdkVersion="24"
+        android:targetSdkVersion="38" />
     <application android:hasCode="false" />
     <overlay
         android:targetPackage="{pkg}"
@@ -217,25 +271,39 @@ def build_single_rro(apk_path: Path, lang: str, tools_dir: Path, out_dir: Path):
 """
         manifest_path.write_text(manifest_xml, encoding="utf-8")
 
-        # 4. Biên dịch bằng aapt2
-        res_zip = tmp_path / "res.zip"
-        c_res = run_cmd([str(aapt2), "compile", "--dir", str(rro_res), "-o", str(res_zip)])
-        if c_res.returncode != 0:
-            return ("fail", pkg, f"aapt2 compile lỗi: {c_res.stderr.strip()[:120]}")
+        # 4. Biên dịch từng file XML sang .flat vào thư mục flat_dir
+        xml_files = sorted(rro_res.rglob("*.xml"))
+        for xf in xml_files:
+            c_res = run_cmd([str(aapt2), "compile", str(xf), "-o", str(flat_dir)])
+            if c_res.returncode != 0:
+                return ("fail", pkg, f"aapt2 compile lỗi ({xf.name}): {c_res.stderr.strip()[:120]}")
 
+        flat_files = sorted(flat_dir.glob("*.flat"))
+        if not flat_files:
+            return ("fail", pkg, "Không tạo được file .flat nào sau khi compile")
+
+        # 5. Link trực tiếp các file .flat vào APK
         unsigned_apk = tmp_path / "unsigned.apk"
-        l_res = run_cmd([
+        link_cmd = [
             str(aapt2), "link",
             "-o", str(unsigned_apk),
             "-I", str(android_jar),
             "--manifest", str(manifest_path),
-            str(res_zip),
+            "--min-sdk-version", "24",
+            "--target-sdk-version", "38",
             "--auto-add-overlay",
-        ])
+        ] + [str(f) for f in flat_files]
+
+        l_res = run_cmd(link_cmd)
         if l_res.returncode != 0:
             return ("fail", pkg, f"aapt2 link lỗi: {l_res.stderr.strip()[:120]}")
 
-        # 5. Zipalign và ký APK
+        # Kiểm tra resources.arsc thực sự có dữ liệu
+        arsc_size = get_arsc_size(unsigned_apk)
+        if arsc_size < 256:
+            return ("fail", pkg, f"resources.arsc rỗng ({arsc_size} bytes)")
+
+        # 6. Zipalign và ký APK
         aligned_apk = tmp_path / "aligned.apk"
         run_cmd([str(zipalign), "-f", "4", str(unsigned_apk), str(aligned_apk)])
 
@@ -251,14 +319,16 @@ def build_single_rro(apk_path: Path, lang: str, tools_dir: Path, out_dir: Path):
         if s_res.returncode != 0:
             return ("fail", pkg, f"apksigner lỗi: {s_res.stderr.strip()[:120]}")
 
-        return ("ok", pkg, f"{total_items} chuỗi -> {overlay_apk_name}")
+        apk_kb = final_apk.stat().st_size / 1024
+        return ("ok", pkg, f"{matched_dirs} ngôn ngữ, {total_items} chuỗi, {apk_kb:.1f} KB -> {overlay_apk_name}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rom-dir", required=True)
     parser.add_argument("--out-dir", required=True)
-    parser.add_argument("--lang", default="vi")
+    parser.add_argument("--lang", default="all")
+    parser.add_argument("--keep-cn-en", action="store_true")
     parser.add_argument("--tools-dir", required=True)
     parser.add_argument("--report", required=True)
     args = parser.parse_args()
@@ -268,15 +338,18 @@ def main():
     tools_dir = Path(args.tools_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    target_langs = parse_langs(args.lang)
+    lang_tag = "all" if target_langs is None else ("multi" if len(target_langs) > 1 else target_langs[0])
+
     apks = find_system_apks(rom_dir)
-    print(f"[INFO] Tìm thấy {len(apks)} APK hệ thống. Đang xử lý đa luồng...")
+    print(f"[INFO] Tìm thấy {len(apks)} APK hệ thống. Đang xử lý đa luồng (mode={args.lang})...")
 
     results = {"ok": [], "skip": [], "fail": []}
     workers = max(2, os.cpu_count() or 4)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futures = [
-            ex.submit(build_single_rro, apk, args.lang, tools_dir, out_dir)
+            ex.submit(build_single_rro, apk, target_langs, lang_tag, args.keep_cn_en, tools_dir, out_dir)
             for apk in apks
         ]
         for fut in concurrent.futures.as_completed(futures):
@@ -285,9 +358,9 @@ def main():
             if status in ("ok", "fail"):
                 print(f"[{status.upper()}] {pkg}: {msg}")
 
-    # Xuất báo cáo Release
     report_lines = [
         f"### Kết quả build gói ngôn ngữ RRO (`{args.lang}`)",
+        f"- **Giữ tiếng Trung/Anh gốc (chế độ all):** `{args.keep_cn_en}`",
         f"- **Tổng số APK đã quét:** {len(apks)}",
         f"- **Thành công:** {len(results['ok'])} overlay",
         f"- **Bỏ qua:** {len(results['skip'])}",
@@ -315,4 +388,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-      

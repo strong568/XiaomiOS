@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import tempfile
+import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -46,7 +47,7 @@ TARGET_XML_FILES = {"strings.xml", "plurals.xml", "arrays.xml"}
 # Tham chiếu tài nguyên nội bộ cần bỏ để aapt2 không báo lỗi unresolved reference
 UNSAFE_REF_RE = re.compile(r"^@(?!android:)[a-zA-Z0-9_.-]+/")
 
-# Khớp thư mục ngôn ngữ chuẩn ISO/BCP-47 (tránh lấy nhầm values-night, values-v31, values-land...)
+# Khớp thư mục ngôn ngữ chuẩn ISO/BCP-47
 ALL_LANG_DIR_RE = re.compile(
     r"^values-(?:([a-z]{2})(?:-r[A-Z]{2})?|(fil|ast|kab|mai|sat)(?:-r[A-Z]{2})?|b\+[a-z]{2,3}(?:\+[A-Za-z0-9]+)*)$"
 )
@@ -63,7 +64,7 @@ def run_cmd(cmd, timeout=180):
 def parse_langs(lang_arg: str):
     cleaned = lang_arg.strip().lower()
     if cleaned == "all":
-        return None  # None = lấy toàn bộ ngôn ngữ
+        return None
     return [x.strip() for x in cleaned.split(",") if x.strip()]
 
 
@@ -176,6 +177,15 @@ def sanitize_xml_file(src_xml: Path, dst_xml: Path) -> int:
     return valid_count
 
 
+def get_arsc_size(apk_path: Path) -> int:
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            info = zf.getinfo("resources.arsc")
+            return info.file_size
+    except Exception:
+        return 0
+
+
 def build_single_rro(
     apk_path: Path,
     target_langs,
@@ -208,8 +218,10 @@ def build_single_rro(
         dec_dir = tmp_path / "decoded"
         rro_dir = tmp_path / "rro"
         rro_res = rro_dir / "res"
+        flat_dir = tmp_path / "flat"
+        flat_dir.mkdir(parents=True, exist_ok=True)
 
-        # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali để chạy nhanh)
+        # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali)
         dec = run_cmd(
             ["java", "-jar", str(apktool_jar), "d", "--no-src", "-f", str(apk_path), "-o", str(dec_dir)],
             timeout=180,
@@ -240,13 +252,16 @@ def build_single_rro(
         if total_items == 0:
             return ("skip", pkg, f"Không có chuỗi hợp lệ ({lang_tag})")
 
-        # 3. Sinh AndroidManifest.xml
+        # 3. Sinh AndroidManifest.xml (kèm uses-sdk minSdkVersion 24, targetSdkVersion 38)
         manifest_path = rro_dir / "AndroidManifest.xml"
         manifest_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{overlay_pkg}"
     android:versionCode="1"
     android:versionName="1.0">
+    <uses-sdk
+        android:minSdkVersion="24"
+        android:targetSdkVersion="38" />
     <application android:hasCode="false" />
     <overlay
         android:targetPackage="{pkg}"
@@ -256,25 +271,39 @@ def build_single_rro(
 """
         manifest_path.write_text(manifest_xml, encoding="utf-8")
 
-        # 4. Biên dịch bằng aapt2
-        res_zip = tmp_path / "res.zip"
-        c_res = run_cmd([str(aapt2), "compile", "--dir", str(rro_res), "-o", str(res_zip)])
-        if c_res.returncode != 0:
-            return ("fail", pkg, f"aapt2 compile lỗi: {c_res.stderr.strip()[:120]}")
+        # 4. Biên dịch từng file XML sang .flat vào thư mục flat_dir
+        xml_files = sorted(rro_res.rglob("*.xml"))
+        for xf in xml_files:
+            c_res = run_cmd([str(aapt2), "compile", str(xf), "-o", str(flat_dir)])
+            if c_res.returncode != 0:
+                return ("fail", pkg, f"aapt2 compile lỗi ({xf.name}): {c_res.stderr.strip()[:120]}")
 
+        flat_files = sorted(flat_dir.glob("*.flat"))
+        if not flat_files:
+            return ("fail", pkg, "Không tạo được file .flat nào sau khi compile")
+
+        # 5. Link trực tiếp các file .flat vào APK
         unsigned_apk = tmp_path / "unsigned.apk"
-        l_res = run_cmd([
+        link_cmd = [
             str(aapt2), "link",
             "-o", str(unsigned_apk),
             "-I", str(android_jar),
             "--manifest", str(manifest_path),
-            str(res_zip),
+            "--min-sdk-version", "24",
+            "--target-sdk-version", "38",
             "--auto-add-overlay",
-        ])
+        ] + [str(f) for f in flat_files]
+
+        l_res = run_cmd(link_cmd)
         if l_res.returncode != 0:
             return ("fail", pkg, f"aapt2 link lỗi: {l_res.stderr.strip()[:120]}")
 
-        # 5. Zipalign và ký APK
+        # Kiểm tra resources.arsc thực sự có dữ liệu
+        arsc_size = get_arsc_size(unsigned_apk)
+        if arsc_size < 256:
+            return ("fail", pkg, f"resources.arsc rỗng ({arsc_size} bytes)")
+
+        # 6. Zipalign và ký APK
         aligned_apk = tmp_path / "aligned.apk"
         run_cmd([str(zipalign), "-f", "4", str(unsigned_apk), str(aligned_apk)])
 
@@ -290,7 +319,8 @@ def build_single_rro(
         if s_res.returncode != 0:
             return ("fail", pkg, f"apksigner lỗi: {s_res.stderr.strip()[:120]}")
 
-        return ("ok", pkg, f"{matched_dirs} ngôn ngữ, {total_items} chuỗi -> {overlay_apk_name}")
+        apk_kb = final_apk.stat().st_size / 1024
+        return ("ok", pkg, f"{matched_dirs} ngôn ngữ, {total_items} chuỗi, {apk_kb:.1f} KB -> {overlay_apk_name}")
 
 
 def main():
@@ -328,7 +358,6 @@ def main():
             if status in ("ok", "fail"):
                 print(f"[{status.upper()}] {pkg}: {msg}")
 
-    # Xuất báo cáo Release
     report_lines = [
         f"### Kết quả build gói ngôn ngữ RRO (`{args.lang}`)",
         f"- **Giữ tiếng Trung/Anh gốc (chế độ all):** `{args.keep_cn_en}`",
