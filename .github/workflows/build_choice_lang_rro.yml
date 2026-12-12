@@ -355,7 +355,7 @@ jobs:
           if [ "${{ inputs.keep_cn_en }}" = "true" ]; then
             EXTRA_FLAGS="--keep-cn-en"
           fi
-          python3 scripts/build_choice_lang_rro.py \
+          python3 scripts/build_lang_rro.py \
             --rom-dir build/baserom/images \
             --out-dir module_out/system/product/overlay \
             --lang "${{ inputs.lang_code }}" \
