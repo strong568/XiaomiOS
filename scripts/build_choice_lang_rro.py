@@ -102,6 +102,22 @@ def find_system_apks(rom_dir: Path):
     return apks
 
 
+def install_frameworks(rom_dir: Path, apktool_jar: Path, fw_dir: Path):
+    """Cài sẵn framework-res.apk và miui-framework.apk 1 lần trước khi chạy đa luồng."""
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    candidates = [
+        "framework-res.apk",
+        "framework-ext-res.apk",
+        "miui-framework.apk",
+        "miuisystem.apk",
+    ]
+    for name in candidates:
+        for fw_apk in rom_dir.rglob(name):
+            print(f"[INFO] Installing framework for apktool: {fw_apk.name}")
+            run_cmd(["java", "-jar", str(apktool_jar), "if", str(fw_apk), "-p", str(fw_dir)], timeout=60)
+            break
+
+
 def get_package_name(aapt2: Path, apk_path: Path):
     res = run_cmd([str(aapt2), "dump", "badging", str(apk_path)], timeout=30)
     if res.returncode != 0:
@@ -192,12 +208,12 @@ def build_single_rro(
     lang_tag: str,
     keep_cn_en: bool,
     tools_dir: Path,
+    fw_dir: Path,
     out_dir: Path,
 ):
     aapt2 = tools_dir / "aapt2"
     zipalign = tools_dir / "zipalign"
     apksigner = tools_dir / "apksigner"
-    android_jar = tools_dir / "android.jar"
     apktool_jar = tools_dir / "apktool.jar"
     keystore = tools_dir / "rro.jks"
 
@@ -219,13 +235,19 @@ def build_single_rro(
         rro_dir = tmp_path / "rro"
         rro_res = rro_dir / "res"
 
-        # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali)
+        # 1. Giải nén tài nguyên bằng apktool (dùng chung fw_dir đã cài sẵn)
         dec = run_cmd(
-            ["java", "-jar", str(apktool_jar), "d", "--no-src", "-f", str(apk_path), "-o", str(dec_dir)],
+            [
+                "java", "-jar", str(apktool_jar),
+                "d", "--no-src", "-f",
+                "-p", str(fw_dir),
+                str(apk_path), "-o", str(dec_dir),
+            ],
             timeout=180,
         )
         if dec.returncode != 0:
-            return ("fail", pkg, f"apktool lỗi: {dec.stderr.strip()[:120]}")
+            err_tail = (dec.stderr or dec.stdout).strip()[-250:]
+            return ("fail", pkg, f"apktool d lỗi: {err_tail}")
 
         # 2. Tìm và lọc các thư mục values-* phù hợp
         res_dir = dec_dir / "res"
@@ -269,21 +291,43 @@ def build_single_rro(
 """
         manifest_path.write_text(manifest_xml, encoding="utf-8")
 
-        # 4. Đóng gói trực tiếp bằng aapt package (tránh lỗi aapt2 tự động bỏ qua values-* khi không có values/ gốc)
+        # Tạo apktool.yml để apktool b đóng gói chuẩn (giữ resources.arsc không nén cho Android 11+)
+        apktool_yml = rro_dir / "apktool.yml"
+        apktool_yml.write_text(
+            """version: 2.9.3
+apkFileName: unsigned.apk
+isFrameworkApk: false
+usesFramework:
+  ids:
+  - 1
+sdkInfo:
+  minSdkVersion: '24'
+  targetSdkVersion: '38'
+packageInfo:
+  forcedPackageId: '127'
+versionInfo:
+  versionCode: '1'
+  versionName: '1.0'
+doNotCompress:
+- resources.arsc
+""",
+            encoding="utf-8",
+        )
+
+        # 4. Đóng gói bằng apktool b (tự động xử lý aapt2 nội bộ và giữ nguyên resources.arsc)
         unsigned_apk = tmp_path / "unsigned.apk"
-        pkg_cmd = [
-            "aapt", "package", "-f",
-            "-M", str(manifest_path),
-            "-S", str(rro_res),
-            "-I", str(android_jar),
-            "-F", str(unsigned_apk),
-            "--min-sdk-version", "24",
-            "--target-sdk-version", "38",
-            "--auto-add-overlay",
-        ]
-        p_res = run_cmd(pkg_cmd)
-        if p_res.returncode != 0:
-            return ("fail", pkg, f"aapt package lỗi: {p_res.stderr.strip()[:160]}")
+        b_res = run_cmd(
+            [
+                "java", "-jar", str(apktool_jar),
+                "b", str(rro_dir),
+                "-p", str(fw_dir),
+                "-o", str(unsigned_apk),
+            ],
+            timeout=180,
+        )
+        if b_res.returncode != 0:
+            err_tail = (b_res.stderr or b_res.stdout).strip()[-250:]
+            return ("fail", pkg, f"apktool b lỗi: {err_tail}")
 
         # Kiểm tra resources.arsc thực sự có dữ liệu
         arsc_size = get_arsc_size(unsigned_apk)
@@ -292,7 +336,7 @@ def build_single_rro(
 
         # 5. Zipalign và ký APK
         aligned_apk = tmp_path / "aligned.apk"
-        run_cmd([str(zipalign), "-f", "4", str(unsigned_apk), str(aligned_apk)])
+        run_cmd([str(zipalign), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
 
         final_apk = out_dir / overlay_apk_name
         s_res = run_cmd([
@@ -304,7 +348,8 @@ def build_single_rro(
             str(aligned_apk),
         ])
         if s_res.returncode != 0:
-            return ("fail", pkg, f"apksigner lỗi: {s_res.stderr.strip()[:120]}")
+            err_tail = (s_res.stderr or s_res.stdout).strip()[-250:]
+            return ("fail", pkg, f"apksigner lỗi: {err_tail}")
 
         apk_kb = final_apk.stat().st_size / 1024
         return ("ok", pkg, f"{matched_dirs} ngôn ngữ, {total_items} chuỗi, {apk_kb:.1f} KB -> {overlay_apk_name}")
@@ -328,6 +373,10 @@ def main():
     target_langs = parse_langs(args.lang)
     lang_tag = "all" if target_langs is None else ("multi" if len(target_langs) > 1 else target_langs[0])
 
+    # Cài sẵn framework 1 lần duy nhất trước khi chạy đa luồng (tránh xung đột file 1.apk)
+    fw_dir = Path("/tmp/apktool_fw")
+    install_frameworks(rom_dir, tools_dir / "apktool.jar", fw_dir)
+
     apks = find_system_apks(rom_dir)
     print(f"[INFO] Tìm thấy {len(apks)} APK hệ thống. Đang xử lý đa luồng (mode={args.lang})...")
 
@@ -336,7 +385,7 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futures = [
-            ex.submit(build_single_rro, apk, target_langs, lang_tag, args.keep_cn_en, tools_dir, out_dir)
+            ex.submit(build_single_rro, apk, target_langs, lang_tag, args.keep_cn_en, tools_dir, fw_dir, out_dir)
             for apk in apks
         ]
         for fut in concurrent.futures.as_completed(futures):
