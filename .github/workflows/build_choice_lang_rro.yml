@@ -403,6 +403,8 @@ jobs:
           EOF
 
           ARCHIVE_NAME="HyperOS4-Lang-${SAFE_LANG^^}-${ROM_TITLE}-${MOD_VER}.zip"
+          rm -f module_out/system/product/overlay/*.idsig
+          
           (cd module_out && zip -r9 "../${ARCHIVE_NAME}" .)
           echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
           echo "TAG_NAME=Lang_${SAFE_LANG^^}_${MOD_VER}_$(date +'%Y%m%d_%H%M')" >> "$GITHUB_ENV"
