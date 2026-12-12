@@ -44,7 +44,7 @@ BLACKLIST_PKGS = (
 # Chỉ lấy 3 loại tệp chứa văn bản dịch
 TARGET_XML_FILES = {"strings.xml", "plurals.xml", "arrays.xml"}
 
-# Tham chiếu tài nguyên nội bộ cần bỏ để aapt2 không báo lỗi unresolved reference
+# Tham chiếu tài nguyên nội bộ cần bỏ để tránh lỗi unresolved reference
 UNSAFE_REF_RE = re.compile(r"^@(?!android:)[a-zA-Z0-9_.-]+/")
 
 # Khớp thư mục ngôn ngữ chuẩn ISO/BCP-47
@@ -218,8 +218,6 @@ def build_single_rro(
         dec_dir = tmp_path / "decoded"
         rro_dir = tmp_path / "rro"
         rro_res = rro_dir / "res"
-        flat_dir = tmp_path / "flat"
-        flat_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Giải nén tài nguyên bằng apktool (bỏ qua smali)
         dec = run_cmd(
@@ -271,39 +269,28 @@ def build_single_rro(
 """
         manifest_path.write_text(manifest_xml, encoding="utf-8")
 
-        # 4. Biên dịch từng file XML sang .flat vào thư mục flat_dir
-        xml_files = sorted(rro_res.rglob("*.xml"))
-        for xf in xml_files:
-            c_res = run_cmd([str(aapt2), "compile", str(xf), "-o", str(flat_dir)])
-            if c_res.returncode != 0:
-                return ("fail", pkg, f"aapt2 compile lỗi ({xf.name}): {c_res.stderr.strip()[:120]}")
-
-        flat_files = sorted(flat_dir.glob("*.flat"))
-        if not flat_files:
-            return ("fail", pkg, "Không tạo được file .flat nào sau khi compile")
-
-        # 5. Link trực tiếp các file .flat vào APK
+        # 4. Đóng gói trực tiếp bằng aapt package (tránh lỗi aapt2 tự động bỏ qua values-* khi không có values/ gốc)
         unsigned_apk = tmp_path / "unsigned.apk"
-        link_cmd = [
-            str(aapt2), "link",
-            "-o", str(unsigned_apk),
+        pkg_cmd = [
+            "aapt", "package", "-f",
+            "-M", str(manifest_path),
+            "-S", str(rro_res),
             "-I", str(android_jar),
-            "--manifest", str(manifest_path),
+            "-F", str(unsigned_apk),
             "--min-sdk-version", "24",
             "--target-sdk-version", "38",
             "--auto-add-overlay",
-        ] + [str(f) for f in flat_files]
-
-        l_res = run_cmd(link_cmd)
-        if l_res.returncode != 0:
-            return ("fail", pkg, f"aapt2 link lỗi: {l_res.stderr.strip()[:120]}")
+        ]
+        p_res = run_cmd(pkg_cmd)
+        if p_res.returncode != 0:
+            return ("fail", pkg, f"aapt package lỗi: {p_res.stderr.strip()[:160]}")
 
         # Kiểm tra resources.arsc thực sự có dữ liệu
         arsc_size = get_arsc_size(unsigned_apk)
         if arsc_size < 256:
             return ("fail", pkg, f"resources.arsc rỗng ({arsc_size} bytes)")
 
-        # 6. Zipalign và ký APK
+        # 5. Zipalign và ký APK
         aligned_apk = tmp_path / "aligned.apk"
         run_cmd([str(zipalign), "-f", "4", str(unsigned_apk), str(aligned_apk)])
 
