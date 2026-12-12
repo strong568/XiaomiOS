@@ -1,4 +1,4 @@
-name: Extract Framework Settings MiuiSystemUI SecurityCenter boot ... AnyRom
+name: Extract Framework Settings MiuiSystemUI SecurityCenter anyApp boot ... AnyRom
 
 on:
   workflow_dispatch:
