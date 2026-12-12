@@ -9,6 +9,9 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+ET.register_namespace("xliff", "urn:oasis:names:tc:xliff:document:1.2")
+
 # Các thư mục chứa APK hệ thống trên HyperOS
 SCAN_SUBDIRS = [
     "framework",
@@ -103,7 +106,7 @@ def find_system_apks(rom_dir: Path):
 
 
 def install_frameworks(rom_dir: Path, apktool_jar: Path, fw_dir: Path):
-    """Cài sẵn framework-res.apk và miui-framework.apk 1 lần trước khi chạy đa luồng."""
+    """Cài sẵn framework 1 lần duy nhất trước khi chạy đa luồng để tránh xung đột file 1.apk."""
     fw_dir.mkdir(parents=True, exist_ok=True)
     candidates = [
         "framework-res.apk",
@@ -173,7 +176,8 @@ def sanitize_xml_file(src_xml: Path, dst_xml: Path) -> int:
         if tag == "string":
             if is_unsafe_text(child.text):
                 continue
-            if child.text and "%" in child.text and "formatted" not in child.attrib:
+            full_text = "".join(child.itertext())
+            if "%" in full_text and "formatted" not in child.attrib:
                 child.set("formatted", "false")
             new_root.append(child)
             seen_names.add((tag, name))
@@ -214,6 +218,7 @@ def build_single_rro(
     aapt2 = tools_dir / "aapt2"
     zipalign = tools_dir / "zipalign"
     apksigner = tools_dir / "apksigner"
+    android_jar = tools_dir / "android.jar"
     apktool_jar = tools_dir / "apktool.jar"
     keystore = tools_dir / "rro.jks"
 
@@ -234,6 +239,8 @@ def build_single_rro(
         dec_dir = tmp_path / "decoded"
         rro_dir = tmp_path / "rro"
         rro_res = rro_dir / "res"
+        flat_dir = tmp_path / "flat"
+        flat_dir.mkdir(parents=True, exist_ok=True)
 
         # 1. Giải nén tài nguyên bằng apktool (dùng chung fw_dir đã cài sẵn)
         dec = run_cmd(
@@ -272,7 +279,7 @@ def build_single_rro(
         if total_items == 0:
             return ("skip", pkg, f"Không có chuỗi hợp lệ ({lang_tag})")
 
-        # 3. Sinh AndroidManifest.xml (kèm uses-sdk minSdkVersion 24, targetSdkVersion 38)
+        # 3. Sinh AndroidManifest.xml (minSdkVersion 24, targetSdkVersion 38)
         manifest_path = rro_dir / "AndroidManifest.xml"
         manifest_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -291,52 +298,49 @@ def build_single_rro(
 """
         manifest_path.write_text(manifest_xml, encoding="utf-8")
 
-        # Tạo apktool.yml để apktool b đóng gói chuẩn (giữ resources.arsc không nén cho Android 11+)
-        apktool_yml = rro_dir / "apktool.yml"
-        apktool_yml.write_text(
-            """version: 2.9.3
-apkFileName: unsigned.apk
-isFrameworkApk: false
-usesFramework:
-  ids:
-  - 1
-sdkInfo:
-  minSdkVersion: '24'
-  targetSdkVersion: '38'
-packageInfo:
-  forcedPackageId: '127'
-versionInfo:
-  versionCode: '1'
-  versionName: '1.0'
-doNotCompress:
-- resources.arsc
-""",
-            encoding="utf-8",
-        )
+        # 4. Biên dịch từng tệp XML sang .flat bằng aapt2 compile
+        xml_files = sorted(rro_res.rglob("*.xml"))
+        for xf in xml_files:
+            c_res = run_cmd([str(aapt2), "compile", str(xf), "-o", str(flat_dir)])
+            if c_res.returncode != 0:
+                err_tail = (c_res.stderr or c_res.stdout).strip()[-250:]
+                return ("fail", pkg, f"aapt2 compile lỗi ({xf.parent.name}/{xf.name}): {err_tail}")
 
-        # 4. Đóng gói bằng apktool b (tự động xử lý aapt2 nội bộ và giữ nguyên resources.arsc)
+        flat_files = sorted(flat_dir.glob("*.flat"))
+        if not flat_files:
+            return ("fail", pkg, "Không tạo được tệp .flat sau khi compile")
+
+        # 5. Đóng gói bằng aapt2 link với --no-resource-removal (giữ nguyên values-* không có values/ gốc)
+        #    và -0 arsc (giữ resources.arsc không nén cho Android 11+)
         unsigned_apk = tmp_path / "unsigned.apk"
-        b_res = run_cmd(
-            [
-                "java", "-jar", str(apktool_jar),
-                "b", str(rro_dir),
-                "-p", str(fw_dir),
-                "-o", str(unsigned_apk),
-            ],
-            timeout=180,
-        )
-        if b_res.returncode != 0:
-            err_tail = (b_res.stderr or b_res.stdout).strip()[-250:]
-            return ("fail", pkg, f"apktool b lỗi: {err_tail}")
+        link_cmd = [
+            str(aapt2), "link",
+            "-o", str(unsigned_apk),
+            "-I", str(android_jar),
+            "--manifest", str(manifest_path),
+            "--min-sdk-version", "24",
+            "--target-sdk-version", "38",
+            "--no-resource-removal",
+            "--auto-add-overlay",
+            "-0", "arsc",
+        ] + [str(f) for f in flat_files]
+
+        l_res = run_cmd(link_cmd)
+        if l_res.returncode != 0:
+            err_tail = (l_res.stderr or l_res.stdout).strip()[-250:]
+            return ("fail", pkg, f"aapt2 link lỗi: {err_tail}")
 
         # Kiểm tra resources.arsc thực sự có dữ liệu
         arsc_size = get_arsc_size(unsigned_apk)
         if arsc_size < 256:
             return ("fail", pkg, f"resources.arsc rỗng ({arsc_size} bytes)")
 
-        # 5. Zipalign và ký APK
+        # 6. Zipalign (căn chỉnh 4-byte) và ký APK
         aligned_apk = tmp_path / "aligned.apk"
-        run_cmd([str(zipalign), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
+        z_res = run_cmd([str(zipalign), "-f", "-p", "4", str(unsigned_apk), str(aligned_apk)])
+        if z_res.returncode != 0:
+            err_tail = (z_res.stderr or z_res.stdout).strip()[-250:]
+            return ("fail", pkg, f"zipalign lỗi: {err_tail}")
 
         final_apk = out_dir / overlay_apk_name
         s_res = run_cmd([
@@ -352,7 +356,12 @@ doNotCompress:
             return ("fail", pkg, f"apksigner lỗi: {err_tail}")
 
         apk_kb = final_apk.stat().st_size / 1024
-        return ("ok", pkg, f"{matched_dirs} ngôn ngữ, {total_items} chuỗi, {apk_kb:.1f} KB -> {overlay_apk_name}")
+        arsc_kb = arsc_size / 1024
+        return (
+            "ok",
+            pkg,
+            f"{matched_dirs} ngôn ngữ, {total_items} chuỗi, arsc {arsc_kb:.1f} KB, apk {apk_kb:.1f} KB -> {overlay_apk_name}",
+        )
 
 
 def main():
@@ -373,7 +382,7 @@ def main():
     target_langs = parse_langs(args.lang)
     lang_tag = "all" if target_langs is None else ("multi" if len(target_langs) > 1 else target_langs[0])
 
-    # Cài sẵn framework 1 lần duy nhất trước khi chạy đa luồng (tránh xung đột file 1.apk)
+    # Cài sẵn framework 1 lần duy nhất trước khi chạy đa luồng
     fw_dir = Path("/tmp/apktool_fw")
     install_frameworks(rom_dir, tools_dir / "apktool.jar", fw_dir)
 
