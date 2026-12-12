@@ -1,0 +1,419 @@
+name: Build HyperOS choice Language RRO Module
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'Link tải ROM Global (Direct / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge)'
+        required: true
+      rom_title:
+        description: 'Tên/Mã bản ROM Global nguồn (VD: HyperOS4_OS4.0.4.0.XPCMIXM)'
+        required: false
+        default: 'HyperOS4_Global'
+      lang_code:
+        description: 'Mã ngôn ngữ: 1 mã (vi), nhiều mã cách nhau dấu phẩy (vi,en,ja), hoặc all (tất cả)'
+        required: false
+        default: 'all'
+      keep_cn_en:
+        description: 'Giữ nguyên tiếng Trung (zh-rCN) và tiếng Anh (en) gốc của ROM China khi chọn all'
+        type: boolean
+        required: false
+        default: true
+      module_version:
+        description: 'Phiên bản module (VD: v2026.12.12)'
+        required: false
+        default: 'v2026.12.12'
+      builder_name:
+        description: 'Tên người thực hiện'
+        required: false
+        default: 'Admin'
+
+jobs:
+  Build-Lang-RRO:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Preserve Android Build Tools & Free Disk Space
+        run: |
+          mkdir -p /tmp/android_tools
+          BT_DIR=$(ls -d /usr/local/lib/android/sdk/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          PL_JAR=$(ls -d /usr/local/lib/android/sdk/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)
+
+          if [ -n "$BT_DIR" ]; then
+            cp -f "$BT_DIR/aapt2" "$BT_DIR/zipalign" "$BT_DIR/apksigner" /tmp/android_tools/
+            cp -rf "$BT_DIR/lib" /tmp/android_tools/ 2>/dev/null || true
+            chmod +x /tmp/android_tools/aapt2 /tmp/android_tools/zipalign /tmp/android_tools/apksigner
+            echo "[INFO] Preserved build-tools from $BT_DIR"
+          fi
+          if [ -n "$PL_JAR" ]; then
+            cp -f "$PL_JAR" /tmp/android_tools/android.jar
+            echo "[INFO] Preserved android.jar from $PL_JAR"
+          fi
+
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Timezone & Install Dependencies
+        run: |
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+          export DEBIAN_FRONTEND=noninteractive
+
+          echo "set man-db/auto-update false" | sudo debconf-communicate
+          sudo dpkg-reconfigure -f noninteractive man-db || true
+          sudo ln -sf /bin/true /usr/local/sbin/update-initramfs
+
+          [ -f setup.sh ] && sudo bash setup.sh || true
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            xmlstarlet aapt p7zip-full libarchive-tools \
+            erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
+            zstd lz4 brotli xz-utils file android-sdk-libsparse-utils curl jq gcc openssl
+          sudo apt-get clean
+
+          sudo rm -f /usr/local/sbin/update-initramfs
+          pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libc++.so.1 /usr/lib/x86_64-linux-gnu/libc++.so 2>/dev/null || true
+          sudo ldconfig
+          [ -d bin ] && sudo chmod -R 777 bin/ || true
+          sudo chmod +x *.sh scripts/*.py 2>/dev/null || true
+
+          # Tải apktool bản mới nhất
+          APKTOOL_URL=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
+          echo "[INFO] Downloading Apktool: $APKTOOL_URL"
+          curl -fsSL "$APKTOOL_URL" -o /tmp/android_tools/apktool.jar
+
+          # Tạo keystore ký RRO
+          keytool -genkeypair -v \
+            -keystore /tmp/android_tools/rro.jks \
+            -alias rrokey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=HyperOSRRO, OU=Lang, O=Custom, L=VN, S=VN, C=VN"
+
+      - name: Build Fallback Lpunpack Script
+        run: |
+          cat << 'EOF' > /tmp/fast_lpunpack.py
+          import os, sys, struct
+
+          LP_PARTITION_RESERVED_BYTES = 4096
+          LP_METADATA_GEOMETRY_MAGIC = 0x616c4467
+          LP_METADATA_HEADER_MAGIC = 0x414C5030
+          LP_SECTOR_SIZE = 512
+          TARGET_PARTS = {'system', 'system_a', 'system_ext', 'system_ext_a', 'product', 'product_a', 'mi_ext', 'mi_ext_a'}
+
+          def unpack_super(img_path, out_dir):
+              os.makedirs(out_dir, exist_ok=True)
+              with open(img_path, 'rb') as f:
+                  f.seek(LP_PARTITION_RESERVED_BYTES)
+                  geom = f.read(4096)
+                  magic, struct_size, max_meta_size = struct.unpack('<II32xI', geom[:44])
+                  if magic != LP_METADATA_GEOMETRY_MAGIC:
+                      raise RuntimeError(f'Invalid geometry magic: {hex(magic)}')
+
+                  base_meta = LP_PARTITION_RESERVED_BYTES + 4096 * 2
+                  meta_offset = None
+                  for candidate in (base_meta, base_meta + max_meta_size):
+                      f.seek(candidate)
+                      hdr = f.read(256)
+                      if len(hdr) >= 12 and struct.unpack('<I', hdr[:4])[0] == LP_METADATA_HEADER_MAGIC:
+                          meta_offset = candidate
+                          break
+                  if meta_offset is None:
+                      raise RuntimeError('Could not find valid LpMetadataHeader magic')
+
+                  h_magic, maj, min_v, h_size = struct.unpack('<IHHI', hdr[:12])
+                  tables_size = struct.unpack('<I', hdr[44:48])[0]
+                  p_off, p_num, p_ent = struct.unpack('<III', hdr[80:92])
+                  e_off, e_num, e_ent = struct.unpack('<III', hdr[92:104])
+
+                  f.seek(meta_offset + h_size)
+                  tables = f.read(tables_size)
+
+                  extents = []
+                  for i in range(e_num):
+                      off = e_off + i * e_ent
+                      num_sec, target_type, target_data, target_src = struct.unpack('<QIQI', tables[off:off+24])
+                      extents.append((num_sec, target_type, target_data))
+
+                  for i in range(p_num):
+                      off = p_off + i * p_ent
+                      raw_name = tables[off:off+36]
+                      name = raw_name.split(b'\x00', 1)[0].decode('utf-8', errors='ignore')
+                      attrs, first_ext, num_ext, group_idx = struct.unpack('<IIII', tables[off+36:off+52])
+                      if not name or num_ext == 0 or name not in TARGET_PARTS:
+                          continue
+                      out_file = os.path.join(out_dir, f'{name}.img')
+                      print(f'[LPUNPACK] Extracting {name}.img ({num_ext} extents)...')
+                      with open(out_file, 'wb') as out_f:
+                          for e_idx in range(first_ext, first_ext + num_ext):
+                              num_sec, target_type, target_data = extents[e_idx]
+                              size_bytes = num_sec * LP_SECTOR_SIZE
+                              if target_type == 0:
+                                  f.seek(target_data * LP_SECTOR_SIZE)
+                                  rem = size_bytes
+                                  while rem > 0:
+                                      chunk = f.read(min(rem, 16 * 1024 * 1024))
+                                      if not chunk:
+                                          break
+                                      out_f.write(chunk)
+                                      rem -= len(chunk)
+                              else:
+                                  out_f.seek(size_bytes - 1, 1)
+                                  out_f.write(b'\x00')
+
+          if __name__ == '__main__':
+              unpack_super(sys.argv[1], sys.argv[2])
+          EOF
+          python3 -c "import textwrap, pathlib; p = pathlib.Path('/tmp/fast_lpunpack.py'); p.write_text(textwrap.dedent(p.read_text()))"
+
+      - name: Download & Unpack Global ROM Partitions
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          sudo env INPUT_URL="$INPUT_URL" RCLONE_CONF="$RCLONE_CONF" GH_ENV="$GITHUB_ENV" bash << 'EOF'
+          set -e
+          work_dir=$(pwd)
+          export PATH="/usr/local/bin:$HOME/.local/bin:$work_dir/bin/$(uname)/$(uname -m)/:$PATH"
+          export LD_LIBRARY_PATH="$work_dir/bin/$(uname)/$(uname -m)/lib:$work_dir/bin/$(uname)/$(uname -m)/:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
+          [ -f "$work_dir/functions.sh" ] && source "$work_dir/functions.sh" || true
+
+          extract_from_zip() {
+            local zip_file="$1" target_pattern="$2" out_dir="$3"
+            mkdir -p "$out_dir"
+            if command -v bsdtar >/dev/null 2>&1; then
+              bsdtar -xvf "$zip_file" -C "$out_dir" --include="*${target_pattern}" || unzip -o -j "$zip_file" "*${target_pattern}" -d "$out_dir" || 7z e -y "$zip_file" "${target_pattern}" -r -o"$out_dir"
+            else
+              unzip -o -j "$zip_file" "*${target_pattern}" -d "$out_dir" || 7z e -y "$zip_file" "${target_pattern}" -r -o"$out_dir"
+            fi
+            find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir/" \; 2>/dev/null || true
+          }
+
+          process_super_image() {
+            local img_file="$1" out_dir="$2"
+            for layer in 1 2 3 4; do
+              local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
+              local file_desc=$(file -b "$img_file" 2>/dev/null || true)
+              if [[ "$magic_hex" == 28b52ffd* ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+                mv -f "$img_file" "${img_file}.zst"
+                zstd -d -f --rm "${img_file}.zst" -o "$img_file"
+              elif [[ "$magic_hex" == 04224d18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+                mv -f "$img_file" "${img_file}.lz4"
+                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
+              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                mv -f "$img_file" "${img_file}.xz"
+                xz -d -f "${img_file}.xz"
+              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                mv -f "$img_file" "${img_file}.gz"
+                gzip -df "${img_file}.gz"
+              elif [[ "$magic_hex" == 3aff26ed* ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                /usr/bin/simg2img "$img_file" "${img_file}.raw"
+                rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
+              else
+                break
+              fi
+            done
+
+            if [ -x "$work_dir/bin/Linux/x86_64/lpunpack" ] && "$work_dir/bin/Linux/x86_64/lpunpack" "$img_file" "$out_dir" 2>/dev/null; then
+              echo "[INFO] Unpacked with native lpunpack."
+            else
+              python3 /tmp/fast_lpunpack.py "$img_file" "$out_dir"
+            fi
+            rm -f "$img_file"
+            for i in "$out_dir"/*_a.img; do [ -f "$i" ] && mv "$i" "${i%_a.img}.img"; done
+          }
+
+          download_universal_rom() {
+            local url="$1"
+            if [[ "$url" =~ drive\.(usercontent\.)?google\.com ]]; then
+              local file_id=$(python3 -c 'import re, sys; m=re.search(r"(?:id=|/d/)([a-zA-Z0-9_-]{20,})", sys.argv[1]); print(m.group(1) if m else "")' "$url")
+              if [ -n "$file_id" ] && [ -n "$RCLONE_CONF" ]; then
+                command -v rclone >/dev/null 2>&1 || curl -fsSL https://rclone.org/install.sh | bash >/dev/null
+                mkdir -p /tmp/rclone_cfg
+                printf '%s' "$RCLONE_CONF" | tr -d '\r\n ' | base64 -d > /tmp/rclone_cfg/rclone.conf
+                local remote_name=$(rclone listremotes --config /tmp/rclone_cfg/rclone.conf | head -n 1)
+                rclone backend copyid "$remote_name" "$file_id" "$work_dir/" --config /tmp/rclone_cfg/rclone.conf --drive-acknowledge-abuse -v || python3 -m gdown "$url" -O "$work_dir/"
+                rm -rf /tmp/rclone_cfg
+              else
+                python3 -m gdown "$url" -O "$work_dir/"
+              fi
+            elif [[ "$url" =~ pixeldrain\.com/u/([a-zA-Z0-9]+) ]]; then
+              aria2c -x 16 -s 16 -k 1M --content-disposition "https://pixeldrain.com/api/file/${BASH_REMATCH[1]}?download" -d "$work_dir"
+            elif [[ "$url" =~ gofile\.io/d/([a-zA-Z0-9]+) ]]; then
+              local token=$(curl -s -X POST "https://api.gofile.io/accounts" | jq -r ".data.token")
+              local dl_link=$(curl -s -H "Authorization: Bearer $token" "https://api.gofile.io/contents/${BASH_REMATCH[1]}?wt=4fd6sg89d7s6" | jq -r ".data.children | to_entries[0].value.link")
+              aria2c -x 16 -s 16 -k 1M --header="Cookie: accountToken=$token" --content-disposition "$dl_link" -d "$work_dir"
+            elif [[ "$url" =~ mediafire\.com ]]; then
+              local direct_mf=$(curl -sL "$url" | grep -oE "https://download[0-9]+\.mediafire\.com/[^\"]+" | head -n 1)
+              aria2c -x 16 -s 16 -k 1M --content-disposition "$direct_mf" -d "$work_dir"
+            elif [[ "$url" =~ sourceforge\.net ]]; then
+              aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "${url%/download}" -d "$work_dir"
+            else
+              aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$url" -d "$work_dir"
+            fi
+          }
+
+          download_universal_rom "$INPUT_URL"
+          baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.zst" \) ! -name "magisk*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+
+          if [[ ! -f "$baserom" ]] || head -c 512 "$baserom" | grep -qiE "<!DOCTYPE html|<html"; then
+            echo "[ERROR] Tải ROM thất bại hoặc bị giới hạn quota!"
+            exit 1
+          fi
+
+          rm -rf build/baserom/
+          mkdir -p build/baserom/images/
+
+          if [[ "$baserom" =~ \.(tgz|tar\.gz)$ ]]; then
+            tar -xzf "$baserom" -C build/baserom/
+            rm -f "$baserom"
+            super_img=$(find build/baserom/ -type f \( -name "super.img" -o -name "super.img.zst" \) | head -n 1)
+            [ -n "$super_img" ] && process_super_image "$super_img" "build/baserom/images"
+          elif [[ "$baserom" =~ \.bin$ ]]; then
+            payload-extract extract -o build/baserom/images/ "$baserom"
+            rm -f "$baserom"
+          elif [[ "$baserom" =~ \.(img|img\.zst)$ ]]; then
+            mv -f "$baserom" "build/baserom/target.img"
+            process_super_image "build/baserom/target.img" "build/baserom/images"
+          else
+            zip_list=$(unzip -Z1 "$baserom" 2>/dev/null || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //")
+            if echo "$zip_list" | grep -q "payload\.bin$"; then
+              extract_from_zip "$baserom" "payload.bin" "build/baserom"
+              rm -f "$baserom"
+              payload-extract extract -o build/baserom/images/ build/baserom/payload.bin
+              rm -f build/baserom/payload.bin
+            elif echo "$zip_list" | grep -q "\.br$"; then
+              7z x -y "$baserom" -obuild/baserom >/dev/null
+              rm -f "$baserom"
+              super_list=$(grep "add " build/baserom/dynamic_partitions_op_list | awk "{ print \$2 }")
+              for part in ${super_list}; do
+                brotli -d "build/baserom/$part.new.dat.br"
+                python3 "$work_dir/bin/Linux/x86_64/sdat2img.py" "build/baserom/$part.transfer.list" "build/baserom/$part.new.dat" "build/baserom/images/$part.img"
+                rm -f "build/baserom/$part.new.dat"
+              done
+            elif echo "$zip_list" | grep -qE "(^|/)super\.img\."; then
+              unzip -o -j "$baserom" "*super.img.*" -d build/baserom || 7z e -y "$baserom" "*super.img.*" -r -obuild/baserom
+              rm -f "$baserom"
+              /usr/bin/simg2img build/baserom/*super.img.* build/baserom/super.img
+              rm -f build/baserom/*super.img.*
+              process_super_image "build/baserom/super.img" "build/baserom/images"
+            elif echo "$zip_list" | grep -qE "(^|/)super\.img"; then
+              extract_from_zip "$baserom" "super.img*" "build/baserom"
+              rm -f "$baserom"
+              super_img=$(find build/baserom -maxdepth 1 -name "super.img*" | head -n 1)
+              process_super_image "$super_img" "build/baserom/images"
+            else
+              echo "[ERROR] Định dạng gói ROM không hỗ trợ."
+              exit 1
+            fi
+          fi
+
+          # Chỉ giữ lại các phân vùng chứa app hệ thống
+          find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" \
+            ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "mi_ext.img" -delete
+
+          for part in system system_ext product mi_ext; do
+            img_path="$work_dir/build/baserom/images/${part}.img"
+            if [ -f "$img_path" ]; then
+              echo "[INFO] Unpacking ${part}.img..."
+              if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$work_dir/build/baserom/images/${part}" "$img_path" 2>/dev/null; then
+                echo "[OK] Extracted ${part} via fsck.erofs"
+              elif declare -f extract_partition >/dev/null 2>&1 && extract_partition "$img_path" "$work_dir/build/baserom/images"; then
+                echo "[OK] Extracted ${part} via extract_partition"
+              else
+                mkdir -p /mnt/rom_part "$work_dir/build/baserom/images/${part}"
+                if mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
+                  cp -rf /mnt/rom_part/. "$work_dir/build/baserom/images/${part}/" || true
+                  umount /mnt/rom_part
+                else
+                  7z x -y "$img_path" -o"$work_dir/build/baserom/images/${part}" >/dev/null
+                fi
+              fi
+              rm -f "$img_path"
+            fi
+          done
+          chmod -R a+rX "$work_dir/build/baserom/images"
+          EOF
+
+      - name: Build Language RRO Overlays
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.keep_cn_en }}" = "true" ]; then
+            EXTRA_FLAGS="--keep-cn-en"
+          fi
+          python3 scripts/build_choice_lang_rro.py \
+            --rom-dir build/baserom/images \
+            --out-dir module_out/system/product/overlay \
+            --lang "${{ inputs.lang_code }}" \
+            --tools-dir /tmp/android_tools \
+            --report /tmp/rro_report.md \
+            $EXTRA_FLAGS
+
+      - name: Package Magisk / KernelSU Module
+        env:
+          ROM_TITLE: ${{ inputs.rom_title }}
+          LANG_CODE: ${{ inputs.lang_code }}
+          MOD_VER: ${{ inputs.module_version }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+        run: |
+          mkdir -p module_out/META-INF/com/google/android
+
+          SAFE_LANG=$(echo "${LANG_CODE}" | tr ',' '_' | tr -dc 'a-zA-Z0-9_' | tr '[:upper:]' '[:lower:]')
+          VER_CODE=$(date +'%Y%m%d%H')
+          cat << EOF > module_out/module.prop
+          id=hyperos_cn2global_lang_${SAFE_LANG}
+          name=HyperOS 4 Language Pack (${LANG_CODE^^}) - CN2Global RRO
+          version=${MOD_VER}
+          versionCode=${VER_CODE}
+          author=${BUILDER_NAME}
+          description=Gói RRO ngôn ngữ (${LANG_CODE}) trích xuất từ ${ROM_TITLE} cho HyperOS China.
+          EOF
+
+          cat << 'EOF' > module_out/META-INF/com/google/android/updater-script
+          #MAGISK
+          EOF
+
+          curl -fsSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
+            -o module_out/META-INF/com/google/android/update-binary
+          chmod +x module_out/META-INF/com/google/android/update-binary
+
+          cat << 'EOF' > module_out/customize.sh
+          ui_print "*********************************************"
+          ui_print "  HyperOS 4 Language RRO Pack (CN2Global)    "
+          ui_print "*********************************************"
+          ui_print "- Đang dọn dẹp resource & package cache..."
+          rm -rf /data/system/package_cache/* 2>/dev/null
+          rm -rf /data/resource-cache/* 2>/dev/null
+          set_perm_recursive "$MODPATH/system/product/overlay" 0 0 0755 0644
+          ui_print "- Hoàn tất! Hãy khởi động lại máy để áp dụng."
+          EOF
+
+          ARCHIVE_NAME="HyperOS4-Lang-${SAFE_LANG^^}-${ROM_TITLE}-${MOD_VER}.zip"
+          (cd module_out && zip -r9 "../${ARCHIVE_NAME}" .)
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=Lang_${SAFE_LANG^^}_${MOD_VER}_$(date +'%Y%m%d_%H%M')" >> "$GITHUB_ENV"
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "HyperOS Lang (${{ inputs.lang_code }}) - ${{ inputs.rom_title }} (${{ inputs.module_version }})"
+          body_path: /tmp/rro_report.md
+          files: |
+            ${{ env.ARCHIVE_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
