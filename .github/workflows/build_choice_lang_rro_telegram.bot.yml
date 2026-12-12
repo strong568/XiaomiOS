@@ -11,7 +11,7 @@ on:
         required: false
         default: 'HyperOS4_Global'
       lang_code:
-        description: 'Mã ngôn ngữ: 1 mã (vi), nhiều mã (vi,en,ja), hoặc all (tất cả)'
+        description: 'Mã ngôn ngữ: 1 mã (vi), nhiều mã (vi,fr,en,ja), hoặc all (tất cả)'
         required: false
         default: 'all'
       keep_cn_en:
@@ -20,7 +20,7 @@ on:
         required: false
         default: true
       module_version:
-        description: 'Phiên bản module (VD: v1.0.0)'
+        description: 'Phiên bản module (VD: v2026.12.12)'
         required: false
         default: 'v2026.12.12'
       builder_name:
@@ -355,7 +355,7 @@ jobs:
           if [ "${{ inputs.keep_cn_en }}" = "true" ]; then
             EXTRA_FLAGS="--keep-cn-en"
           fi
-          python3 scripts/build_choice_lang_rro.py \
+          python3 scripts/build_lang_rro.py \
             --rom-dir build/baserom/images \
             --out-dir module_out/system/product/overlay \
             --lang "${{ inputs.lang_code }}" \
