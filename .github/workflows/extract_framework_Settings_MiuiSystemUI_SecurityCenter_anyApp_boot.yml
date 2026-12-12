@@ -1,4 +1,4 @@
-name: Extract Framework Settings MiuiSystemUI SecurityCenter anyApp boot ... AnyRom
+name: Extract Framework Settings MiuiSystemUI SecurityCenter anyApp boot vendor_boot ... AnyRom
 
 on:
   workflow_dispatch:
@@ -201,6 +201,33 @@ jobs:
           source "$work_dir/functions.sh"
           baserom=""
 
+          BOOT_STAGE="/tmp/boot_imgs_stage"
+          rm -rf "$BOOT_STAGE"
+          mkdir -p "$BOOT_STAGE"
+
+          stash_boot_file() {
+            local src_file="$1"
+            local img_name="$2"
+            [ "$INC_BOOT_IMGS" == "true" ] || return 0
+            [ -f "$src_file" ] && [ -s "$src_file" ] || return 0
+            if [ ! -f "$BOOT_STAGE/$img_name" ]; then
+              cp -f "$src_file" "$BOOT_STAGE/$img_name"
+              echo "[BOOT-STASH] Lưu sẵn $img_name ($(du -h "$BOOT_STAGE/$img_name" | cut -f1))"
+            fi
+          }
+
+          stash_boot_from_dir() {
+            local search_dir="$1"
+            [ "$INC_BOOT_IMGS" == "true" ] || return 0
+            [ -d "$search_dir" ] || return 0
+            for img_name in boot.img dtbo.img vendor_boot.img; do
+              if [ ! -f "$BOOT_STAGE/$img_name" ]; then
+                found=$(find "$search_dir" -type f -name "$img_name" 2>/dev/null | head -n 1)
+                [ -n "$found" ] && stash_boot_file "$found" "$img_name"
+              fi
+            done
+          }
+
           extract_from_zip() {
             local zip_file="$1"
             local target_pattern="$2"
@@ -219,7 +246,7 @@ jobs:
             local dest_dir="$2"
             [ "$INC_BOOT_IMGS" == "true" ] || return 0
             [ -f "$archive_file" ] || return 0
-            mkdir -p "$dest_dir"
+            mkdir -p "$dest_dir" "$BOOT_STAGE"
             for img_name in boot.img dtbo.img vendor_boot.img; do
               if [ ! -f "$dest_dir/$img_name" ]; then
                 if unzip -Z1 "$archive_file" 2>/dev/null | grep -qiE "(^|/)${img_name}$"; then
@@ -228,6 +255,7 @@ jobs:
                   7z e -y "$archive_file" "*${img_name}" -r -o"$dest_dir" >/dev/null 2>&1 || true
                 fi
               fi
+              [ -f "$dest_dir/$img_name" ] && stash_boot_file "$dest_dir/$img_name" "$img_name"
             done
           }
 
@@ -410,9 +438,10 @@ jobs:
           if [[ "$baserom" =~ \.(tgz|tar\.gz)$ ]]; then
               echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
               tar -xzf "$baserom" -C build/baserom/
+              stash_boot_from_dir "build/baserom"
               if [ "$INC_BOOT_IMGS" == "true" ]; then
                 for img_name in boot.img dtbo.img vendor_boot.img; do
-                  found_img=$(find build/baserom/ -maxdepth 4 -type f -name "$img_name" | head -n 1)
+                  found_img=$(find build/baserom/ -type f -name "$img_name" | head -n 1)
                   [ -n "$found_img" ] && [ ! -f "build/baserom/images/$img_name" ] && cp -f "$found_img" "build/baserom/images/$img_name"
                 done
               fi
@@ -425,6 +454,7 @@ jobs:
           elif [[ "$baserom" =~ \.bin$ ]]; then
               echo "[INFO] Extracting direct payload.bin..."
               payload-extract extract -o build/baserom/images/ "$baserom"
+              stash_boot_from_dir "build/baserom/images"
               rm -f "$baserom"
           else
               zip_list=$(unzip -Z1 "$baserom" 2>/dev/null || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //" | tr -d '\r')
@@ -434,12 +464,18 @@ jobs:
                   extract_from_zip "$baserom" "payload.bin" "build/baserom"
                   rm -f "$baserom"
                   payload_file=$(find build/baserom/ -iname "payload.bin" | head -n 1)
+                  if [ "$INC_BOOT_IMGS" == "true" ] && [ -n "$payload_file" ]; then
+                    payload-extract extract -p boot,dtbo,vendor_boot -o "$BOOT_STAGE" "$payload_file" 2>/dev/null || true
+                    stash_boot_from_dir "$BOOT_STAGE"
+                  fi
                   payload-extract extract -o build/baserom/images/ "$payload_file"
+                  stash_boot_from_dir "build/baserom/images"
                   rm -f "$payload_file"
 
               elif echo "$zip_list" | grep -qi "\.br$"; then
                   echo "[INFO] Extracting new.dat.br..."
                   7z x -y "$baserom" -obuild/baserom >/dev/null
+                  stash_boot_from_dir "build/baserom"
                   rm -f "$baserom"
                   super_list=$(grep "add " build/baserom/dynamic_partitions_op_list | awk "{ print \$2 }")
                   for part in ${super_list}; do
@@ -477,6 +513,8 @@ jobs:
                   exit 1
               fi
           fi
+
+          stash_boot_from_dir "$work_dir/build"
 
           find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" \
             ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "vendor.img" \
@@ -647,17 +685,24 @@ jobs:
           ROM_TITLE: ${{ inputs.rom_title }}
         run: |
           sudo env ROM_TITLE="$ROM_TITLE" GH_ENV="$GITHUB_ENV" bash << 'EOF'
+          set -e
           work_dir=$(pwd)
-          base_img_dir="$work_dir/build/baserom/images"
-          boot_stage="/tmp/boot_imgs_pkg"
-          rm -rf "$boot_stage"
-          mkdir -p "$boot_stage"
+          BOOT_STAGE="/tmp/boot_imgs_stage"
+          mkdir -p "$BOOT_STAGE"
+
+          for img_name in boot.img dtbo.img vendor_boot.img; do
+            if [ ! -f "$BOOT_STAGE/$img_name" ] || [ ! -s "$BOOT_STAGE/$img_name" ]; then
+              found=$(find "$work_dir" -maxdepth 5 -type f -name "$img_name" 2>/dev/null | head -n 1)
+              if [ -n "$found" ] && [ -s "$found" ]; then
+                cp -f "$found" "$BOOT_STAGE/$img_name"
+              fi
+            fi
+          done
 
           found_count=0
           for img_name in boot.img dtbo.img vendor_boot.img; do
-            if [ -f "$base_img_dir/$img_name" ]; then
-              cp -f "$base_img_dir/$img_name" "$boot_stage/$img_name"
-              echo "[FOUND] Đã tách riêng $img_name ($(du -h "$base_img_dir/$img_name" | cut -f1))"
+            if [ -f "$BOOT_STAGE/$img_name" ] && [ -s "$BOOT_STAGE/$img_name" ]; then
+              echo "[FOUND] Đã gom $img_name ($(du -h "$BOOT_STAGE/$img_name" | cut -f1))"
               found_count=$((found_count + 1))
             else
               echo "[WARNING] Không tìm thấy $img_name trong ROM"
@@ -670,14 +715,18 @@ jobs:
             boot_zip_name="Boot_Imgs_${safe_title}"
             boot_zip_path="$work_dir/${boot_zip_name}.zip"
 
-            pushd "$boot_stage" > /dev/null
+            rm -f "$boot_zip_path"
+            pushd "$BOOT_STAGE" > /dev/null
             zip -0 -r "$boot_zip_path" ./*
             popd > /dev/null
+            chmod 666 "$boot_zip_path"
 
+            echo "[INFO] Đã tạo gói boot: $boot_zip_path ($(du -h "$boot_zip_path" | cut -f1))"
             echo "BOOT_IMGS_ZIP_NAME=$boot_zip_name" >> "$GH_ENV"
             echo "BOOT_IMGS_ZIP_PATH=$boot_zip_path" >> "$GH_ENV"
+          else
+            echo "[WARNING] Không có file boot/dtbo/vendor_boot nào để đóng gói."
           fi
-          rm -rf "$boot_stage"
           EOF
 
       - name: Upload Framework to Artifacts
@@ -739,7 +788,7 @@ jobs:
             echo "- **Thời gian:** \`$BUILD_TIME\`"
           } > /tmp/release_body.md
 
-      - name: Publish Framework to GitHub Releases
+      - name: Publish Framework & Boot to GitHub Releases
         uses: softprops/action-gh-release@v2
         if: env.DUMP_STOCK_PATH != ''
         with:
@@ -748,14 +797,6 @@ jobs:
           body_path: /tmp/release_body.md
           files: |
             ${{ env.DUMP_STOCK_PATH }}
+            ${{ env.BOOT_IMGS_ZIP_PATH }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload Boot Zip to GitHub Releases
-        if: env.BOOT_IMGS_ZIP_PATH != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.release_info.outputs.tag_name }}
-          BOOT_ZIP_PATH: ${{ env.BOOT_IMGS_ZIP_PATH }}
-        run: |
-          gh release upload "$TAG_NAME" "$BOOT_ZIP_PATH" --clobber
