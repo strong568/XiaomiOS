@@ -80,7 +80,7 @@ jobs:
           sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends \
             xmlstarlet aapt p7zip-full libarchive-tools python3-pip \
-            erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
+            erofs-utils f2fs-tools e2fsprogs libc++1 libc++abi1 unzip aria2 \
             zstd lz4 brotli xz-utils bzip2 file android-sdk-libsparse-utils curl jq gcc openssl
           sudo apt-get clean
 
@@ -708,6 +708,92 @@ jobs:
             fi
           }
 
+          # Bung 1 phân vùng hệ thống an toàn (chạy đa tầng fallback, bọc subshell tránh exit 1 đột ngột)
+          extract_fs_partition() {
+            local part="$1"
+            local img_path="$2"
+            local part_dir="$work_dir/build/baserom/images/${part}"
+            local bak_path="${img_path}.bak"
+
+            unwrap_single_image "$img_path"
+            local fs_desc=$(file -b "$img_path" 2>/dev/null || true)
+            echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1)) | ${fs_desc}..."
+            ln -f "$img_path" "$bak_path" 2>/dev/null || cp -f --reflink=auto "$img_path" "$bak_path"
+
+            local extracted=false
+
+            # 1. EROFS -> ưu tiên fsck.erofs
+            if [ "$extracted" = false ] && command -v fsck.erofs >/dev/null 2>&1; then
+              if echo "$fs_desc" | grep -qi "EROFS" || fsck.erofs --extract="$part_dir" "$img_path" 2>/dev/null; then
+                rm -rf "$part_dir"
+                if fsck.erofs --extract="$part_dir" "$img_path" 2>/dev/null && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                  echo "[OK] Extracted ${part} via fsck.erofs"
+                  extracted=true
+                fi
+              fi
+            fi
+
+            # 2. Loop-mount chỉ đọc (xử lý cực nhanh & chuẩn cho EXT2/EXT3/EXT4/F2FS/EROFS trên Linux kernel)
+            if [ "$extracted" = false ]; then
+              rm -rf "$part_dir"
+              mkdir -p /mnt/rom_part "$part_dir"
+              umount /mnt/rom_part 2>/dev/null || true
+              modprobe erofs 2>/dev/null || true
+              modprobe f2fs 2>/dev/null || true
+
+              if mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null \
+                || mount -t ext4 -o loop,ro,noload "$img_path" /mnt/rom_part 2>/dev/null \
+                || mount -t erofs -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null \
+                || mount -t f2fs -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
+                cp -a /mnt/rom_part/. "$part_dir/" 2>/dev/null || cp -rP /mnt/rom_part/. "$part_dir/" 2>/dev/null || true
+                umount /mnt/rom_part 2>/dev/null || true
+                if [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                  echo "[OK] Extracted ${part} via loop-mount"
+                  extracted=true
+                fi
+              fi
+            fi
+
+            # 3. Fallback: extract_partition từ functions.sh chạy TRONG SUBSHELL ( ... ) để không làm chết script chính
+            if [ "$extracted" = false ] && declare -f extract_partition >/dev/null 2>&1; then
+              rm -rf "$part_dir"
+              if ( extract_partition "$img_path" "$work_dir/build/baserom/images" ) && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                echo "[OK] Extracted ${part} via extract_partition"
+                extracted=true
+              else
+                echo "[WARN] extract_partition failed for ${part}, restoring image and trying next fallback..."
+                if [ ! -f "$img_path" ] && [ -f "$bak_path" ]; then
+                  mv -f "$bak_path" "$img_path"
+                  ln -f "$img_path" "$bak_path" 2>/dev/null || true
+                fi
+              fi
+            fi
+
+            # 4. Fallback: debugfs (e2fsprogs) cho EXT2/EXT3/EXT4 không cần loop device
+            if [ "$extracted" = false ] && command -v debugfs >/dev/null 2>&1 && echo "$fs_desc" | grep -qiE "ext[234]"; then
+              rm -rf "$part_dir" && mkdir -p "$part_dir"
+              if debugfs -R "rdump / $part_dir" "$img_path" >/dev/null 2>&1 && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                echo "[OK] Extracted ${part} via debugfs"
+                extracted=true
+              fi
+            fi
+
+            # 5. Fallback cuối: 7z
+            if [ "$extracted" = false ]; then
+              rm -rf "$part_dir" && mkdir -p "$part_dir"
+              if 7z x -y "$img_path" -o"$part_dir" >/dev/null 2>&1 && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                echo "[OK] Extracted ${part} via 7z"
+                extracted=true
+              fi
+            fi
+
+            rm -f "$img_path" "$bak_path"
+            if [ "$extracted" = false ]; then
+              echo "[ERROR] Không thể bung phân vùng ${part}.img (${fs_desc}) bằng mọi phương thức!"
+              exit 1
+            fi
+          }
+
           # 1. Bộ tải đa năng tốc độ cao
           download_universal_rom() {
             local url="$1"
@@ -883,7 +969,7 @@ jobs:
           else
             zip_list=$(unzip -Z1 "$baserom" 2>/dev/null | tr -d '\r' || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //" | tr -d '\r')
 
-            # Lọc danh sách các file super/custom (mọi đuôi: super, super.zst, super.img, super.img.zst, super.7z, super.img.0, custom.img...)
+            # Lọc danh sách các file super/custom (mọi đuôi: super, super.zst, super.img, super.new.img.zst, super.7z, super.img.0, custom.img...)
             super_entries=$(echo "$zip_list" | grep -iE "(^|/)(super|custom)(_a)?([._-][^/]+)?$" \
               | grep -viE "(super_empty|empty|/\s*$|\.(txt|sh|bat|cmd|exe|dll|apk|xml|json|md5|sha1|sha256|sig|prop|cfg|ini|log|py)$)" || true)
 
@@ -945,36 +1031,11 @@ jobs:
           find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" \
             ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "mi_ext.img" -delete
 
-          # 3. Bung các phân vùng hệ thống (EROFs / EXT4 / F2FS / 7z fallback)
+          # 3. Bung các phân vùng hệ thống (EROFs / Loop-mount EXT2-EXT4-F2FS / Subshell extract_partition / debugfs / 7z)
           for part in system system_ext product mi_ext; do
             img_path="$work_dir/build/baserom/images/${part}.img"
-            bak_path="${img_path}.bak"
             if [ -f "$img_path" ]; then
-              unwrap_single_image "$img_path"
-              echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1)) | $(file -b "$img_path")..."
-              ln -f "$img_path" "$bak_path" 2>/dev/null || cp -f --reflink=auto "$img_path" "$bak_path"
-
-              if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$work_dir/build/baserom/images/${part}" "$img_path" 2>/dev/null; then
-                echo "[OK] Extracted ${part} via fsck.erofs"
-              elif declare -f extract_partition >/dev/null 2>&1 && extract_partition "$img_path" "$work_dir/build/baserom/images"; then
-                echo "[OK] Extracted ${part} via extract_partition"
-              else
-                [ -f "$bak_path" ] && ! [ "$bak_path" -ef "$img_path" ] && mv -f "$bak_path" "$img_path"
-                rm -rf "$work_dir/build/baserom/images/${part}"
-                mkdir -p /mnt/rom_part "$work_dir/build/baserom/images/${part}"
-                umount /mnt/rom_part 2>/dev/null || true
-                modprobe erofs 2>/dev/null || true
-                modprobe f2fs 2>/dev/null || true
-                if mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
-                  cp -rf /mnt/rom_part/. "$work_dir/build/baserom/images/${part}/" || true
-                  umount /mnt/rom_part
-                  echo "[OK] Extracted ${part} via loop-mount"
-                else
-                  7z x -y "$img_path" -o"$work_dir/build/baserom/images/${part}" >/dev/null
-                  echo "[OK] Extracted ${part} via 7z"
-                fi
-              fi
-              rm -f "$img_path" "$bak_path"
+              extract_fs_partition "$part" "$img_path"
             fi
           done
           chmod -R a+rX "$work_dir/build/baserom/images"
