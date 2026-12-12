@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+from datetime import datetime
 import os
 import re
 import subprocess
@@ -280,12 +281,13 @@ def build_single_rro(
             return ("skip", pkg, f"Không có chuỗi hợp lệ ({lang_tag})")
 
         # 3. Sinh AndroidManifest.xml (minSdkVersion 24, targetSdkVersion 38)
+        version_name = datetime.now().strftime("%Y.%m.%d")
         manifest_path = rro_dir / "AndroidManifest.xml"
         manifest_xml = f"""<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{overlay_pkg}"
-    android:versionCode="1"
-    android:versionName="1.0">
+    android:versionCode="17"
+    android:versionName="{version_name}">
     <uses-sdk
         android:minSdkVersion="24"
         android:targetSdkVersion="38" />
@@ -354,6 +356,11 @@ def build_single_rro(
         if s_res.returncode != 0:
             err_tail = (s_res.stderr or s_res.stdout).strip()[-250:]
             return ("fail", pkg, f"apksigner lỗi: {err_tail}")
+
+        # Xóa tệp .idsig dư thừa sinh ra bởi apksigner (nếu có)
+        idsig_path = Path(f"{final_apk}.idsig")
+        if idsig_path.exists():
+            idsig_path.unlink(missing_ok=True)
 
         apk_kb = final_apk.stat().st_size / 1024
         arsc_kb = arsc_size / 1024
