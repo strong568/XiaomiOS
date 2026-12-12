@@ -15,9 +15,9 @@ on:
         required: false
         default: 'vi'
       module_version:
-        description: 'Phiên bản module (VD: v1.0.0)'
+        description: 'Phiên bản module (VD: v2026.12.12)'
         required: false
-        default: 'v1.0.0'
+        default: 'v2026.12.12'
       builder_name:
         description: 'Tên người thực hiện'
         required: false
@@ -398,4 +398,72 @@ jobs:
           chmod -R a+rX "$work_dir/build/baserom/images"
           EOF
 
-     
+      - name: Build Language RRO Overlays
+        run: |
+          python3 scripts/build_lang_rro.py \
+            --rom-dir build/baserom/images \
+            --out-dir module_out/system/product/overlay \
+            --lang "${{ inputs.lang_code }}" \
+            --tools-dir /tmp/android_tools \
+            --report /tmp/rro_report.md
+
+      - name: Package Magisk / KernelSU Module
+        env:
+          ROM_TITLE: ${{ inputs.rom_title }}
+          LANG_CODE: ${{ inputs.lang_code }}
+          MOD_VER: ${{ inputs.module_version }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+        run: |
+          mkdir -p module_out/META-INF/com/google/android
+
+          VER_CODE=$(date +'%Y%m%d%H')
+          cat << EOF > module_out/module.prop
+          id=hyperos_cn2global_lang_${LANG_CODE}
+          name=HyperOS 4 Language Pack (${LANG_CODE^^}) - CN2Global RRO
+          version=${MOD_VER}
+          versionCode=${VER_CODE}
+          author=${BUILDER_NAME}
+          description=Gói RRO ngôn ngữ (${LANG_CODE}) trích xuất từ ${ROM_TITLE} cho HyperOS China.
+          EOF
+
+          cat << 'EOF' > module_out/META-INF/com/google/android/updater-script
+          #MAGISK
+          EOF
+
+          curl -fsSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
+            -o module_out/META-INF/com/google/android/update-binary
+          chmod +x module_out/META-INF/com/google/android/update-binary
+
+          cat << 'EOF' > module_out/customize.sh
+          ui_print "*********************************************"
+          ui_print "  HyperOS 4 Language RRO Pack (CN2Global)    "
+          ui_print "*********************************************"
+          ui_print "- Đang dọn dẹp resource & package cache..."
+          rm -rf /data/system/package_cache/* 2>/dev/null
+          rm -rf /data/resource-cache/* 2>/dev/null
+          set_perm_recursive "$MODPATH/system/product/overlay" 0 0 0755 0644
+          ui_print "- Hoàn tất! Hãy khởi động lại máy để áp dụng."
+          EOF
+
+          ARCHIVE_NAME="HyperOS4-Lang-${LANG_CODE^^}-${ROM_TITLE}-${MOD_VER}.zip"
+          (cd module_out && zip -r9 "../${ARCHIVE_NAME}" .)
+          echo "ARCHIVE_NAME=${ARCHIVE_NAME}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=Lang_${LANG_CODE^^}_${MOD_VER}_$(date +'%Y%m%d_%H%M')" >> "$GITHUB_ENV"
+
+      - name: Upload Module to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_NAME }}
+          retention-days: 7
+          
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "HyperOS Lang (${{ inputs.lang_code }}) - ${{ inputs.rom_title }} (${{ inputs.module_version }})"
+          body_path: /tmp/rro_report.md
+          files: |
+            ${{ env.ARCHIVE_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

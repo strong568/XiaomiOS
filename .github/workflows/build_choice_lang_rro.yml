@@ -425,11 +425,21 @@ jobs:
           path: ${{ env.ARCHIVE_NAME }}
           retention-days: 7
 
-      - name: Print Download Link to Summary
+      - name: Print Download Link & Report to Summary
         run: |
           {
-            echo "## Tải xuống Module"
-            echo "- **GitHub Release:** https://github.com/${{ github.repository }}/releases/tag/${{ env.TAG_NAME }}"
-            echo "- **Tên file:** \`${{ env.ARCHIVE_NAME }}\`"
+            echo "## Build thành công — Tải xuống Module"
+            echo ""
+            echo "| Thông tin | Chi tiết |"
+            echo "| :--- | :--- |"
+            echo "| **File Module** | \`${{ env.ARCHIVE_NAME }}\` (${{ env.ARCHIVE_SIZE }}) |"
+            echo "| **Ngôn ngữ** | \`${{ inputs.lang_code }}\` |"
+            echo "| **ROM nguồn** | \`${{ inputs.rom_title }}\` |"
+            echo "| **Tải trực tiếp (.zip)** | [Bấm để tải ngay](${{ env.DIRECT_DL_URL }}) |"
+            echo "| **Trang GitHub Release** | [${{ env.TAG_NAME }}](${{ env.RELEASE_URL }}) |"
+            echo ""
+            echo "---"
+            cat /tmp/rro_report.md
           } >> "$GITHUB_STEP_SUMMARY"
-                  
+
+          echo "::notice title=Build thành công::Tải module tại: ${{ env.DIRECT_DL_URL }}"
