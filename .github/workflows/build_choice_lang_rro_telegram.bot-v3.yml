@@ -486,7 +486,7 @@ jobs:
             echo "[SUCCESS] Giải mã hoàn tất: $(basename "$enc_file") ($(du -h "$enc_file" | cut -f1))"
           }
 
-          # Bóc tối đa 6 lớp nén/mã hóa/sparse dựa theo Hex Magic cho 1 file ảnh đơn lẻ (partition img)
+          # Bóc tối đa 6 lớp nén/mã hóa/sparse dựa CHÍNH XÁC theo Hex Magic cho 1 file ảnh đơn lẻ (không đụng vào filesystem gốc)
           unwrap_single_image() {
             local img_file="$1"
             for layer in 1 2 3 4 5 6; do
@@ -494,41 +494,69 @@ jobs:
               local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
               local file_desc=$(file -b "$img_file" 2>/dev/null || true)
 
-              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "openssl enc"; then
+              # Nếu đã là ảnh filesystem (ext2/ext3/ext4/erofs/f2fs/squashfs) thì dừng ngay, không giải nén nhầm!
+              if echo "$file_desc" | grep -qiE "filesystem|EROFS|F2FS|ext[234]|Squashfs"; then
+                break
+              fi
+
+              if [[ "$magic_hex" == 53616c7465645f5f* ]]; then
                 decrypt_openssl_image "$img_file"
-              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]]; then
                 echo "[INFO] [Unwrap] Giải nén Zstd trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.zst"
-                zstd -d -f --rm "${img_file}.zst" -o "$img_file"
-              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+                if ! zstd -d -f --rm "${img_file}.zst" -o "$img_file"; then
+                  mv -f "${img_file}.zst" "$img_file"
+                  break
+                fi
+              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]]; then
                 echo "[INFO] [Unwrap] Giải nén LZ4 trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.lz4"
-                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
-              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                if ! lz4 -d -f --rm "${img_file}.lz4" "$img_file"; then
+                  mv -f "${img_file}.lz4" "$img_file"
+                  break
+                fi
+              elif [[ "$magic_hex" == fd377a585a00* ]]; then
                 echo "[INFO] [Unwrap] Giải nén XZ trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.xz"
-                xz -d -f "${img_file}.xz"
-              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                if ! xz -d -f "${img_file}.xz"; then
+                  mv -f "${img_file}.xz" "$img_file"
+                  break
+                fi
+              elif [[ "$magic_hex" == 1f8b08* ]]; then
                 echo "[INFO] [Unwrap] Giải nén Gzip trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.gz"
-                gzip -df "${img_file}.gz"
-              elif [[ "$magic_hex" == 425a68* ]] || echo "$file_desc" | grep -qi "bzip2 compressed"; then
+                if ! gzip -df "${img_file}.gz"; then
+                  mv -f "${img_file}.gz" "$img_file"
+                  break
+                fi
+              elif [[ "$magic_hex" == 425a68* ]]; then
                 echo "[INFO] [Unwrap] Giải nén Bzip2 trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.bz2"
-                bzip2 -df "${img_file}.bz2"
-              elif [[ "$magic_hex" == 3aff26ed* ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                if ! bzip2 -df "${img_file}.bz2"; then
+                  mv -f "${img_file}.bz2" "$img_file"
+                  break
+                fi
+              elif [[ "$magic_hex" == 3aff26ed* ]]; then
                 echo "[INFO] [Unwrap] Converting Android sparse image $(basename "$img_file") to raw..."
-                /usr/bin/simg2img "$img_file" "${img_file}.raw"
-                rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
-              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "7-zip archive|Zip archive|tar archive"; then
+                if /usr/bin/simg2img "$img_file" "${img_file}.raw"; then
+                  rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
+                else
+                  rm -f "${img_file}.raw"
+                  break
+                fi
+              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]]; then
                 echo "[INFO] [Unwrap] Giải nén archive $(basename "$img_file") ($file_desc)..."
                 local sub_dir="${img_file}_arc"
                 rm -rf "$sub_dir" && mkdir -p "$sub_dir"
-                7z x -y "$img_file" -o"$sub_dir" >/dev/null
-                local inner_file=$(find "$sub_dir" -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
-                if [ -n "$inner_file" ]; then
-                  rm -f "$img_file"
-                  mv -f "$inner_file" "$img_file"
+                if 7z x -y "$img_file" -o"$sub_dir" >/dev/null 2>&1; then
+                  local inner_file=$(find "$sub_dir" -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+                  if [ -n "$inner_file" ]; then
+                    rm -f "$img_file"
+                    mv -f "$inner_file" "$img_file"
+                  fi
+                else
+                  rm -rf "$sub_dir"
+                  break
                 fi
                 rm -rf "$sub_dir"
               else
@@ -548,30 +576,34 @@ jobs:
               local file_desc=$(file -b "$img_file" 2>/dev/null || true)
               echo "[INFO] [Layer $layer] $(basename "$img_file"): size=$(stat -c%s "$img_file") | magic=${magic_hex:0:16} | type=$file_desc"
 
-              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "openssl enc"; then
+              if echo "$file_desc" | grep -qiE "filesystem|EROFS|F2FS|ext[234]|Squashfs"; then
+                break
+              fi
+
+              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "^openssl enc"; then
                 decrypt_openssl_image "$img_file"
 
-              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "^Zstandard"; then
                 echo "[INFO] Giải nén Zstd trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.zst"
                 zstd -d -f --rm "${img_file}.zst" -o "$img_file"
 
-              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "^LZ4"; then
                 echo "[INFO] Giải nén LZ4 trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.lz4"
                 lz4 -d -f --rm "${img_file}.lz4" "$img_file"
 
-              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "^XZ compressed"; then
                 echo "[INFO] Giải nén XZ trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.xz"
                 xz -d -f "${img_file}.xz"
 
-              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+              elif [[ "$magic_hex" == 1f8b08* ]] || echo "$file_desc" | grep -qi "^gzip compressed"; then
                 echo "[INFO] Giải nén Gzip trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.gz"
                 gzip -df "${img_file}.gz"
 
-              elif [[ "$magic_hex" == 425a68* ]] || echo "$file_desc" | grep -qi "bzip2 compressed"; then
+              elif [[ "$magic_hex" == 425a68* ]] || echo "$file_desc" | grep -qi "^bzip2 compressed"; then
                 echo "[INFO] Giải nén Bzip2 trên $(basename "$img_file")..."
                 mv -f "$img_file" "${img_file}.bz2"
                 bzip2 -df "${img_file}.bz2"
@@ -581,7 +613,7 @@ jobs:
                 /usr/bin/simg2img "$img_file" "${img_file}.raw"
                 rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
 
-              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "tar archive|7-zip archive|Zip archive"; then
+              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "^(POSIX tar|GNU tar|tar archive|7-zip archive|Zip archive)"; then
                 echo "[INFO] $(basename "$img_file") là file archive ($file_desc), đang giải nén nội dung..."
                 local arc_dir="${img_file}_extracted"
                 rm -rf "$arc_dir" && mkdir -p "$arc_dir"
@@ -708,7 +740,7 @@ jobs:
             fi
           }
 
-          # Bung 1 phân vùng hệ thống an toàn (chạy đa tầng fallback, bọc subshell tránh exit 1 đột ngột)
+          # Bung 1 phân vùng hệ thống an toàn (chạy đa tầng fallback, mi_ext không bắt buộc gây dừng build)
           extract_fs_partition() {
             local part="$1"
             local img_path="$2"
@@ -722,18 +754,16 @@ jobs:
 
             local extracted=false
 
-            # 1. EROFS -> ưu tiên fsck.erofs
+            # 1. EROFS -> ưu tiên fsck.erofs (chỉ chạy 1 lần)
             if [ "$extracted" = false ] && command -v fsck.erofs >/dev/null 2>&1; then
-              if echo "$fs_desc" | grep -qi "EROFS" || fsck.erofs --extract="$part_dir" "$img_path" 2>/dev/null; then
-                rm -rf "$part_dir"
-                if fsck.erofs --extract="$part_dir" "$img_path" 2>/dev/null && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
-                  echo "[OK] Extracted ${part} via fsck.erofs"
-                  extracted=true
-                fi
+              rm -rf "$part_dir"
+              if fsck.erofs --extract="$part_dir" "$img_path" 2>/dev/null && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
+                echo "[OK] Extracted ${part} via fsck.erofs"
+                extracted=true
               fi
             fi
 
-            # 2. Loop-mount chỉ đọc (xử lý cực nhanh & chuẩn cho EXT2/EXT3/EXT4/F2FS/EROFS trên Linux kernel)
+            # 2. Loop-mount chỉ đọc (EXT2/EXT3/EXT4/F2FS/EROFS)
             if [ "$extracted" = false ]; then
               rm -rf "$part_dir"
               mkdir -p /mnt/rom_part "$part_dir"
@@ -750,11 +780,14 @@ jobs:
                 if [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
                   echo "[OK] Extracted ${part} via loop-mount"
                   extracted=true
+                elif [ "$part" = "mi_ext" ]; then
+                  echo "[INFO] Phân vùng mi_ext rỗng sau khi mount, bỏ qua."
+                  extracted=true
                 fi
               fi
             fi
 
-            # 3. Fallback: extract_partition từ functions.sh chạy TRONG SUBSHELL ( ... ) để không làm chết script chính
+            # 3. Fallback: extract_partition từ functions.sh chạy TRONG SUBSHELL ( ... )
             if [ "$extracted" = false ] && declare -f extract_partition >/dev/null 2>&1; then
               rm -rf "$part_dir"
               if ( extract_partition "$img_path" "$work_dir/build/baserom/images" ) && [ -n "$(ls -A "$part_dir" 2>/dev/null)" ]; then
@@ -789,8 +822,13 @@ jobs:
 
             rm -f "$img_path" "$bak_path"
             if [ "$extracted" = false ]; then
-              echo "[ERROR] Không thể bung phân vùng ${part}.img (${fs_desc}) bằng mọi phương thức!"
-              exit 1
+              if [ "$part" = "mi_ext" ]; then
+                echo "[WARN] Bỏ qua phân vùng phụ mi_ext (${fs_desc}) để tiếp tục build RRO."
+                rm -rf "$part_dir"
+              else
+                echo "[ERROR] Không thể bung phân vùng ${part}.img (${fs_desc}) bằng mọi phương thức!"
+                exit 1
+              fi
             fi
           }
 
@@ -1031,14 +1069,14 @@ jobs:
           find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" \
             ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "mi_ext.img" -delete
 
-          # 3. Bung các phân vùng hệ thống (EROFs / Loop-mount EXT2-EXT4-F2FS / Subshell extract_partition / debugfs / 7z)
+          # 3. Bung các phân vùng hệ thống
           for part in system system_ext product mi_ext; do
             img_path="$work_dir/build/baserom/images/${part}.img"
             if [ -f "$img_path" ]; then
               extract_fs_partition "$part" "$img_path"
             fi
           done
-          chmod -R a+rX "$work_dir/build/baserom/images"
+          chmod -R a+rX "$work_dir/build/baserom/images" 2>/dev/null || true
           EOF
 
       - name: Build Language RRO Overlays
