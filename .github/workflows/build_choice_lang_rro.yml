@@ -417,3 +417,19 @@ jobs:
             ${{ env.ARCHIVE_NAME }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Module to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_NAME }}
+          retention-days: 7
+
+      - name: Print Download Link to Summary
+        run: |
+          {
+            echo "## Tải xuống Module"
+            echo "- **GitHub Release:** https://github.com/${{ github.repository }}/releases/tag/${{ env.TAG_NAME }}"
+            echo "- **Tên file:** \`${{ env.ARCHIVE_NAME }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+                  
