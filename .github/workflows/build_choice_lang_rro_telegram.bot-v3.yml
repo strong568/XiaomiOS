@@ -1,0 +1,1112 @@
+name: Build HyperOS choice Language RRO Module Bot telegram v3
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'Link tải ROM Global (HuggingFace / Direct / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge)'
+        required: true
+        default: 'https://huggingface.co/Strong568/Mirror-Cloud/resolve/main/HyperHT_annibale_global_OS4.0.2.0.XPKMIXM_081126_b2.zip'
+      rom_title:
+        description: 'Tên/Mã bản ROM Global nguồn (VD: HyperHT_annibale_global_OS4.0.2.0.XPKMIXM)'
+        required: false
+        default: 'HyperHT_annibale_global_OS4.0.2.0.XPKMIXM'
+      lang_code:
+        description: 'Mã ngôn ngữ: 1 mã (vi), nhiều mã (vi,fr,en,ja), hoặc all (tất cả)'
+        required: false
+        default: 'all'
+      keep_cn_en:
+        description: 'Giữ nguyên tiếng Trung (zh-rCN) và tiếng Anh (en) gốc của ROM China khi chọn all'
+        type: boolean
+        required: false
+        default: true
+      module_version:
+        description: 'Phiên bản module (VD: v2026.12.12)'
+        required: false
+        default: 'v2026.12.12'
+      builder_name:
+        description: 'Tên người thực hiện'
+        required: false
+        default: 'Admin'
+
+jobs:
+  Build-Lang-RRO:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Preserve Android Build Tools & Free Disk Space
+        run: |
+          mkdir -p /tmp/android_tools
+          BT_DIR=$(ls -d /usr/local/lib/android/sdk/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          PL_JAR=$(ls -d /usr/local/lib/android/sdk/platforms/android-*/android.jar 2>/dev/null | sort -V | tail -n 1)
+
+          if [ -n "$BT_DIR" ]; then
+            cp -f "$BT_DIR/aapt2" "$BT_DIR/zipalign" "$BT_DIR/apksigner" /tmp/android_tools/
+            cp -rf "$BT_DIR/lib" /tmp/android_tools/ 2>/dev/null || true
+            chmod +x /tmp/android_tools/aapt2 /tmp/android_tools/zipalign /tmp/android_tools/apksigner
+            echo "[INFO] Preserved build-tools from $BT_DIR"
+          fi
+          if [ -n "$PL_JAR" ]; then
+            cp -f "$PL_JAR" /tmp/android_tools/android.jar
+            echo "[INFO] Preserved android.jar from $PL_JAR"
+          fi
+
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/share/swift
+          df -h /
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Timezone & Install Dependencies
+        run: |
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+          export DEBIAN_FRONTEND=noninteractive
+
+          echo "set man-db/auto-update false" | sudo debconf-communicate
+          sudo dpkg-reconfigure -f noninteractive man-db || true
+          sudo ln -sf /bin/true /usr/local/sbin/update-initramfs
+
+          [ -f setup.sh ] && sudo bash setup.sh || true
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            xmlstarlet aapt p7zip-full libarchive-tools python3-pip \
+            erofs-utils f2fs-tools libc++1 libc++abi1 unzip aria2 \
+            zstd lz4 brotli xz-utils bzip2 file android-sdk-libsparse-utils curl jq gcc openssl
+          sudo apt-get clean
+
+          sudo rm -f /usr/local/sbin/update-initramfs
+
+          # Cài gdown ở mức hệ thống cho đúng /usr/bin/python3 để sudo luôn gọi được
+          sudo /usr/bin/python3 -m pip install --break-system-packages --no-cache-dir -q gdown \
+            || sudo /usr/bin/python3 -m pip install --no-cache-dir -q gdown
+          sudo /usr/bin/python3 -c "import gdown; print('[OK] gdown installed:', gdown.__file__)"
+
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libc++.so.1 /usr/lib/x86_64-linux-gnu/libc++.so 2>/dev/null || true
+          sudo ldconfig
+          [ -d bin ] && sudo chmod -R 777 bin/ || true
+          sudo chmod +x *.sh scripts/*.py 2>/dev/null || true
+
+          # Tải apktool bản mới nhất
+          APKTOOL_URL=$(curl -fsSL https://api.github.com/repos/iBotPeaches/Apktool/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith(".jar")) | .browser_download_url' | head -n 1)
+          echo "[INFO] Downloading Apktool: $APKTOOL_URL"
+          curl -fsSL "$APKTOOL_URL" -o /tmp/android_tools/apktool.jar
+
+          # Tạo keystore ký RRO
+          keytool -genkeypair -v \
+            -keystore /tmp/android_tools/rro.jks \
+            -alias rrokey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=HyperOSRRO, OU=Lang, O=Custom, L=VN, S=VN, C=VN"
+
+      - name: Build OpenSSL Key-Dumper Hook, Fallback ELF Loader & Fast Lpunpack
+        run: |
+          cat << 'EOF' > /tmp/hook_openssl.c
+          #define _GNU_SOURCE
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include <dlfcn.h>
+          #include <sys/statvfs.h>
+
+          static void save_kv(const char *k, const char *v) {
+              FILE *f = fopen("/tmp/found_key.env", "a");
+              if (!f) return;
+              fprintf(f, "%s='", k);
+              for (const char *p = v; *p; p++) {
+                  if (*p == '\'') fprintf(f, "'\\''");
+                  else fputc(*p, f);
+              }
+              fprintf(f, "'\n");
+              fclose(f);
+          }
+
+          static void dump_key_iv_and_exit(const unsigned char *key, const unsigned char *iv) {
+              char khex[65] = {0}, ivhex[33] = {0};
+              for (int i = 0; i < 32; i++) sprintf(khex + i * 2, "%02x", key[i]);
+              for (int i = 0; i < 16; i++) sprintf(ivhex + i * 2, "%02x", iv[i]);
+              printf("\n[FOUND AES KEY] key=%s | iv=%s\n", khex, ivhex);
+              fflush(stdout);
+              save_kv("FOUND_KEY_HEX", khex);
+              save_kv("FOUND_IV_HEX", ivhex);
+              _exit(0);
+          }
+
+          int statvfs(const char *path, struct statvfs *buf) {
+              int (*orig)(const char *, struct statvfs *) = dlsym(RTLD_NEXT, "statvfs");
+              if (orig) orig(path, buf);
+              if (buf) {
+                  if (buf->f_bsize == 0) buf->f_bsize = 4096;
+                  if (buf->f_frsize == 0) buf->f_frsize = 4096;
+                  buf->f_blocks = 100000000ULL;
+                  buf->f_bfree  = 100000000ULL;
+                  buf->f_bavail = 100000000ULL;
+              }
+              return 0;
+          }
+
+          int PKCS5_PBKDF2_HMAC(const char *pass, int passlen,
+                                const unsigned char *salt, int saltlen,
+                                int iter, const void *digest,
+                                int keylen, unsigned char *out) {
+              char buf[1024] = {0};
+              size_t real_len = 0;
+              if (pass) {
+                  real_len = (passlen < 0) ? strlen(pass) : (size_t)passlen;
+                  if (real_len > 1023) real_len = 1023;
+                  memcpy(buf, pass, real_len);
+              }
+              printf("\n[FOUND PASSWORD] len=%zu | iter=%d | keylen=%d\n", real_len, iter, keylen);
+              fflush(stdout);
+
+              char iter_str[32];
+              snprintf(iter_str, sizeof(iter_str), "%d", iter);
+              save_kv("FOUND_PASS", buf);
+              save_kv("FOUND_ITER", iter_str);
+
+              int (*orig)(const char *, int, const unsigned char *, int, int, const void *, int, unsigned char *);
+              orig = dlsym(RTLD_NEXT, "PKCS5_PBKDF2_HMAC");
+              return orig ? orig(pass, passlen, salt, saltlen, iter, digest, keylen, out) : 1;
+          }
+
+          int EVP_DecryptInit_ex(void *ctx, const void *type, void *impl,
+                                 const unsigned char *key, const unsigned char *iv) {
+              if (key && iv) dump_key_iv_and_exit(key, iv);
+              int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *);
+              orig = dlsym(RTLD_NEXT, "EVP_DecryptInit_ex");
+              return orig ? orig(ctx, type, impl, key, iv) : 1;
+          }
+
+          int EVP_CipherInit_ex(void *ctx, const void *type, void *impl,
+                                const unsigned char *key, const unsigned char *iv, int enc) {
+              if (enc == 0 && key && iv) dump_key_iv_and_exit(key, iv);
+              int (*orig)(void *, const void *, void *, const unsigned char *, const unsigned char *, int);
+              orig = dlsym(RTLD_NEXT, "EVP_CipherInit_ex");
+              return orig ? orig(ctx, type, impl, key, iv, enc) : 1;
+          }
+
+          FILE *popen(const char *command, const char *type) {
+              if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+                  FILE *f = tmpfile();
+                  if (f && strstr(command, "devices")) {
+                      fputs("12345678\tfastboot\n", f);
+                      rewind(f);
+                  }
+                  return f;
+              }
+              FILE *(*orig)(const char *, const char *) = dlsym(RTLD_NEXT, "popen");
+              return orig ? orig(command, type) : NULL;
+          }
+
+          int system(const char *command) {
+              if (command && (strstr(command, "fastboot") || strstr(command, "adb"))) {
+                  return 0;
+              }
+              int (*orig)(const char *) = dlsym(RTLD_NEXT, "system");
+              return orig ? orig(command) : 0;
+          }
+          EOF
+          gcc -shared -fPIC /tmp/hook_openssl.c -o /tmp/hook_openssl.so -ldl
+
+          cat << 'EOF' > /tmp/elf_map_run.c
+          #define _GNU_SOURCE
+          #include <elf.h>
+          #include <fcntl.h>
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/mman.h>
+          #include <unistd.h>
+
+          int main(int argc, char **argv, char **envp) {
+              if (argc < 2) return 1;
+              int fd = open(argv[1], O_RDONLY);
+              if (fd < 0) { perror("open"); return 1; }
+
+              Elf64_Ehdr eh;
+              if (pread(fd, &eh, sizeof(eh), 0) != sizeof(eh)) { perror("pread ehdr"); return 1; }
+              if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0) {
+                  fprintf(stderr, "Not an ELF file\n");
+                  return 1;
+              }
+
+              Elf64_Phdr *ph = calloc(eh.e_phnum, sizeof(Elf64_Phdr));
+              if (pread(fd, ph, eh.e_phnum * sizeof(Elf64_Phdr), eh.e_phoff) != (ssize_t)(eh.e_phnum * sizeof(Elf64_Phdr))) {
+                  perror("pread phdr");
+                  return 1;
+              }
+
+              for (int i = 0; i < eh.e_phnum; i++) {
+                  if (ph[i].p_type != PT_LOAD) continue;
+                  size_t page = 0x1000;
+                  uintptr_t aligned_va = ph[i].p_vaddr & ~(page - 1);
+                  size_t delta = ph[i].p_vaddr - aligned_va;
+                  size_t map_len = ((ph[i].p_memsz + delta + page - 1) / page) * page;
+
+                  void *addr = mmap((void *)aligned_va, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                  if (addr == MAP_FAILED) {
+                      addr = mmap((void *)aligned_va, map_len, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                  }
+                  if (addr == MAP_FAILED) { perror("mmap"); return 1; }
+
+                  if (ph[i].p_filesz > 0) {
+                      pread(fd, (uint8_t *)addr + delta, ph[i].p_filesz, ph[i].p_offset);
+                  }
+                  int prot = 0;
+                  if (ph[i].p_flags & PF_R) prot |= PROT_READ;
+                  if (ph[i].p_flags & PF_W) prot |= PROT_WRITE;
+                  if (ph[i].p_flags & PF_X) prot |= PROT_EXEC;
+                  mprotect(addr, map_len, prot | PROT_READ | PROT_WRITE);
+              }
+
+              close(fd);
+              void (*entry)(void) = (void (*)(void))eh.e_entry;
+              entry();
+              return 0;
+          }
+          EOF
+          gcc -O2 /tmp/elf_map_run.c -o /tmp/elf_map_run
+
+          cat << 'EOF' > /tmp/fast_lpunpack.py
+          import os, sys, struct
+
+          LP_PARTITION_RESERVED_BYTES = 4096
+          LP_METADATA_GEOMETRY_MAGIC = 0x616c4467
+          LP_METADATA_HEADER_MAGIC = 0x414C5030
+          LP_SECTOR_SIZE = 512
+          TARGET_PARTS = {
+              'system', 'system_a',
+              'system_ext', 'system_ext_a',
+              'product', 'product_a',
+              'mi_ext', 'mi_ext_a',
+          }
+
+          def unpack_super(img_path, out_dir):
+              os.makedirs(out_dir, exist_ok=True)
+              with open(img_path, 'rb') as f:
+                  f.seek(LP_PARTITION_RESERVED_BYTES)
+                  geom = f.read(4096)
+                  magic, struct_size, max_meta_size = struct.unpack('<II32xI', geom[:44])
+                  if magic != LP_METADATA_GEOMETRY_MAGIC:
+                      raise RuntimeError(f'Invalid geometry magic: {hex(magic)}')
+
+                  base_meta = LP_PARTITION_RESERVED_BYTES + 4096 * 2
+                  meta_offset = None
+                  for candidate in (base_meta, base_meta + max_meta_size):
+                      f.seek(candidate)
+                      hdr = f.read(256)
+                      if len(hdr) >= 12 and struct.unpack('<I', hdr[:4])[0] == LP_METADATA_HEADER_MAGIC:
+                          meta_offset = candidate
+                          break
+                  if meta_offset is None:
+                      raise RuntimeError('Could not find valid LpMetadataHeader magic')
+
+                  h_magic, maj, min_v, h_size = struct.unpack('<IHHI', hdr[:12])
+                  tables_size = struct.unpack('<I', hdr[44:48])[0]
+                  p_off, p_num, p_ent = struct.unpack('<III', hdr[80:92])
+                  e_off, e_num, e_ent = struct.unpack('<III', hdr[92:104])
+
+                  f.seek(meta_offset + h_size)
+                  tables = f.read(tables_size)
+
+                  extents = []
+                  for i in range(e_num):
+                      off = e_off + i * e_ent
+                      num_sec, target_type, target_data, target_src = struct.unpack('<QIQI', tables[off:off+24])
+                      extents.append((num_sec, target_type, target_data))
+
+                  for i in range(p_num):
+                      off = p_off + i * p_ent
+                      raw_name = tables[off:off+36]
+                      name = raw_name.split(b'\x00', 1)[0].decode('utf-8', errors='ignore')
+                      attrs, first_ext, num_ext, group_idx = struct.unpack('<IIII', tables[off+36:off+52])
+                      if not name or num_ext == 0 or name not in TARGET_PARTS:
+                          continue
+                      out_file = os.path.join(out_dir, f'{name}.img')
+                      print(f'[LPUNPACK] Extracting {name}.img ({num_ext} extents)...')
+                      with open(out_file, 'wb') as out_f:
+                          for e_idx in range(first_ext, first_ext + num_ext):
+                              num_sec, target_type, target_data = extents[e_idx]
+                              size_bytes = num_sec * LP_SECTOR_SIZE
+                              if target_type == 0:
+                                  f.seek(target_data * LP_SECTOR_SIZE)
+                                  rem = size_bytes
+                                  while rem > 0:
+                                      chunk = f.read(min(rem, 16 * 1024 * 1024))
+                                      if not chunk:
+                                          break
+                                      out_f.write(chunk)
+                                      rem -= len(chunk)
+                              else:
+                                  out_f.seek(size_bytes - 1, 1)
+                                  out_f.write(b'\x00')
+
+          if __name__ == '__main__':
+              unpack_super(sys.argv[1], sys.argv[2])
+          EOF
+          python3 -c "import textwrap, pathlib; p = pathlib.Path('/tmp/fast_lpunpack.py'); p.write_text(textwrap.dedent(p.read_text()))"
+
+      - name: Download & Unpack Global ROM Partitions
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          sudo env INPUT_URL="$INPUT_URL" RCLONE_CONF="$RCLONE_CONF" HF_TOKEN="$HF_TOKEN" GH_ENV="$GITHUB_ENV" bash << 'EOF'
+          set -e
+          work_dir=$(pwd)
+          export PATH="/usr/local/bin:$HOME/.local/bin:$work_dir/bin/$(uname)/$(uname -m)/:$PATH"
+          export LD_LIBRARY_PATH="$work_dir/bin/$(uname)/$(uname -m)/lib:$work_dir/bin/$(uname)/$(uname -m)/:/usr/lib/x86_64-linux-gnu:$LD_LIBRARY_PATH"
+          [ -f "$work_dir/functions.sh" ] && source "$work_dir/functions.sh" || true
+          baserom=""
+
+          extract_entry_from_zip() {
+            local zip_file="$1"
+            local exact_entry="$2"
+            local out_dir="$3"
+            mkdir -p "$out_dir"
+            echo "[INFO] Extracting entry: $exact_entry"
+            unzip -o -j "$zip_file" "$exact_entry" -d "$out_dir" 2>/dev/null \
+              || 7z e -y "$zip_file" "$exact_entry" -o"$out_dir" >/dev/null 2>&1 \
+              || bsdtar -xvf "$zip_file" -C "$out_dir" --include="*$(basename "$exact_entry")"
+            find "$out_dir" -mindepth 2 -type f -exec mv -f {} "$out_dir/" \; 2>/dev/null || true
+          }
+
+          extract_scripts_from_zip() {
+            local zip_file="$1"
+            local out_dir="$2"
+            mkdir -p "$out_dir"
+            7z e -y "$zip_file" -o"$out_dir" \
+              -x'!*.img*' -x'!*.bin' -x'!*.dat*' -x'!*.br' -x'!*.zst*' -x'!*.7z*' -x'!*.lz4*' -x'!*.xz*' -x'!*.gz*' >/dev/null 2>&1 || true
+          }
+
+          find_ld_so() {
+            for p in /lib64/ld-linux-x86-64.so.2 /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2; do
+              if [ -x "$p" ] || [ -f "$p" ]; then
+                echo "$p"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          decrypt_openssl_image() {
+            local enc_file="$1"
+            echo "[INFO] Phát hiện OpenSSL Salted__ trên $(basename "$enc_file"), đang tự dò key..."
+            rm -f /tmp/found_key.env
+
+            local elf_bin=""
+            if [ -d "/tmp/rom_scripts" ]; then
+              for cand in /tmp/rom_scripts/*linux* /tmp/rom_scripts/*; do
+                if [ -f "$cand" ] && [ "$(head -c 4 "$cand" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
+                  elf_bin="$cand"
+                  break
+                fi
+              done
+            fi
+
+            if [ -n "$elf_bin" ]; then
+              echo "[INFO] Đang chạy probe trên $(basename "$elf_bin") (file: $(file -b "$elf_bin" 2>/dev/null || true))..."
+              rm -rf /tmp/probe_rom
+              mkdir -p /tmp/probe_rom/firmware-update /tmp/probe_rom/images /tmp/probe_rom/bin
+              cp -f /tmp/rom_scripts/* /tmp/probe_rom/ 2>/dev/null || true
+              cp -f "$elf_bin" /tmp/probe_rom/installer.bin
+              chmod +x /tmp/probe_rom/installer.bin
+
+              head -c 65536 "$enc_file" > /tmp/probe_rom/firmware-update/custom.img
+              cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/images/custom.img
+              cp -f /tmp/probe_rom/firmware-update/custom.img /tmp/probe_rom/custom.img
+
+              printf '#!/bin/sh\necho "12345678\tfastboot"\nexit 0\n' > /tmp/probe_rom/bin/fastboot
+              printf '#!/bin/sh\nexit 0\n' > /tmp/probe_rom/bin/adb
+              chmod +x /tmp/probe_rom/bin/fastboot /tmp/probe_rom/bin/adb
+
+              local ld_bin
+              ld_bin=$(find_ld_so || true)
+
+              for ans in "2\ny\ny\n\n\n" "1\ny\ny\n\n\n" "y\n2\ny\n\n\n" "y\n1\ny\n\n\n"; do
+                if [ -n "$ld_bin" ]; then
+                  (
+                    cd /tmp/probe_rom
+                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" "$ld_bin" --preload /tmp/hook_openssl.so ./installer.bin || true
+                  )
+                fi
+                [ -f /tmp/found_key.env ] && break
+
+                if [ -x /tmp/elf_map_run ]; then
+                  (
+                    cd /tmp/probe_rom
+                    printf "%b" "$ans" | timeout 8s env PATH="/tmp/probe_rom/bin:$PATH" LD_PRELOAD=/tmp/hook_openssl.so /tmp/elf_map_run ./installer.bin || true
+                  )
+                fi
+                [ -f /tmp/found_key.env ] && break
+              done
+              rm -rf /tmp/probe_rom
+            fi
+
+            if [ ! -f /tmp/found_key.env ]; then
+              echo "[ERROR] Không thể trích xuất key/password từ bộ cài đặt ROM!"
+              exit 1
+            fi
+
+            source /tmp/found_key.env
+            local dec_ok=false
+            if [ -n "$FOUND_PASS" ] && [ -n "$FOUND_ITER" ]; then
+              echo "[INFO] Giải mã bằng OpenSSL PBKDF2 (iter=$FOUND_ITER)..."
+              if openssl enc -d -aes-256-cbc -pbkdf2 -md sha256 -iter "$FOUND_ITER" -pass "pass:$FOUND_PASS" -in "$enc_file" -out "${enc_file}.dec"; then
+                dec_ok=true
+              fi
+            fi
+            if [ "$dec_ok" = false ] && [ -n "$FOUND_KEY_HEX" ] && [ -n "$FOUND_IV_HEX" ]; then
+              echo "[INFO] Giải mã bằng AES-256-CBC Key/IV trực tiếp..."
+              if tail -c +17 "$enc_file" | openssl enc -d -aes-256-cbc -K "$FOUND_KEY_HEX" -iv "$FOUND_IV_HEX" -out "${enc_file}.dec"; then
+                dec_ok=true
+              fi
+            fi
+            if [ "$dec_ok" = false ] || [ ! -s "${enc_file}.dec" ]; then
+              echo "[ERROR] Giải mã OpenSSL thất bại!"
+              exit 1
+            fi
+            rm -f "$enc_file" && mv -f "${enc_file}.dec" "$enc_file"
+            echo "[SUCCESS] Giải mã hoàn tất: $(basename "$enc_file") ($(du -h "$enc_file" | cut -f1))"
+          }
+
+          # Bóc tối đa 6 lớp nén/mã hóa/sparse dựa theo Hex Magic cho 1 file ảnh đơn lẻ (partition img)
+          unwrap_single_image() {
+            local img_file="$1"
+            for layer in 1 2 3 4 5 6; do
+              [ -f "$img_file" ] || return 0
+              local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
+              local file_desc=$(file -b "$img_file" 2>/dev/null || true)
+
+              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "openssl enc"; then
+                decrypt_openssl_image "$img_file"
+              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+                echo "[INFO] [Unwrap] Giải nén Zstd trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.zst"
+                zstd -d -f --rm "${img_file}.zst" -o "$img_file"
+              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+                echo "[INFO] [Unwrap] Giải nén LZ4 trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.lz4"
+                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
+              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                echo "[INFO] [Unwrap] Giải nén XZ trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.xz"
+                xz -d -f "${img_file}.xz"
+              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                echo "[INFO] [Unwrap] Giải nén Gzip trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.gz"
+                gzip -df "${img_file}.gz"
+              elif [[ "$magic_hex" == 425a68* ]] || echo "$file_desc" | grep -qi "bzip2 compressed"; then
+                echo "[INFO] [Unwrap] Giải nén Bzip2 trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.bz2"
+                bzip2 -df "${img_file}.bz2"
+              elif [[ "$magic_hex" == 3aff26ed* ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                echo "[INFO] [Unwrap] Converting Android sparse image $(basename "$img_file") to raw..."
+                /usr/bin/simg2img "$img_file" "${img_file}.raw"
+                rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
+              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "7-zip archive|Zip archive|tar archive"; then
+                echo "[INFO] [Unwrap] Giải nén archive $(basename "$img_file") ($file_desc)..."
+                local sub_dir="${img_file}_arc"
+                rm -rf "$sub_dir" && mkdir -p "$sub_dir"
+                7z x -y "$img_file" -o"$sub_dir" >/dev/null
+                local inner_file=$(find "$sub_dir" -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+                if [ -n "$inner_file" ]; then
+                  rm -f "$img_file"
+                  mv -f "$inner_file" "$img_file"
+                fi
+                rm -rf "$sub_dir"
+              else
+                break
+              fi
+            done
+          }
+
+          # Bóc tối đa 6 lớp cho super.img / custom.img: OpenSSL -> Zstd/LZ4/XZ/Gzip/Bzip2 -> 7z/Zip/Tar -> Sparse -> LP Offset -> lpunpack
+          process_super_image() {
+            local img_file="$1"
+            local out_dir="$2"
+            mkdir -p "$out_dir"
+
+            for layer in 1 2 3 4 5 6; do
+              local magic_hex=$(head -c 16 "$img_file" | od -An -tx1 | tr -d " \n")
+              local file_desc=$(file -b "$img_file" 2>/dev/null || true)
+              echo "[INFO] [Layer $layer] $(basename "$img_file"): size=$(stat -c%s "$img_file") | magic=${magic_hex:0:16} | type=$file_desc"
+
+              if [[ "$magic_hex" == 53616c7465645f5f* ]] || echo "$file_desc" | grep -qi "openssl enc"; then
+                decrypt_openssl_image "$img_file"
+
+              elif [[ "$magic_hex" == 28b52ffd* ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18 ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+                echo "[INFO] Giải nén Zstd trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.zst"
+                zstd -d -f --rm "${img_file}.zst" -o "$img_file"
+
+              elif [[ "$magic_hex" == 04224d18* ]] || [[ "$magic_hex" == 02214c18* ]] || echo "$file_desc" | grep -qi "LZ4"; then
+                echo "[INFO] Giải nén LZ4 trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.lz4"
+                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
+
+              elif [[ "$magic_hex" == fd377a585a00* ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                echo "[INFO] Giải nén XZ trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.xz"
+                xz -d -f "${img_file}.xz"
+
+              elif [[ "$magic_hex" == 1f8b* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                echo "[INFO] Giải nén Gzip trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.gz"
+                gzip -df "${img_file}.gz"
+
+              elif [[ "$magic_hex" == 425a68* ]] || echo "$file_desc" | grep -qi "bzip2 compressed"; then
+                echo "[INFO] Giải nén Bzip2 trên $(basename "$img_file")..."
+                mv -f "$img_file" "${img_file}.bz2"
+                bzip2 -df "${img_file}.bz2"
+
+              elif [[ "$magic_hex" == 3aff26ed* ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                echo "[INFO] Converting Android sparse image to raw..."
+                /usr/bin/simg2img "$img_file" "${img_file}.raw"
+                rm -f "$img_file" && mv -f "${img_file}.raw" "$img_file"
+
+              elif [[ "$magic_hex" == 377abcaf271c* ]] || [[ "$magic_hex" == 504b0304* ]] || echo "$file_desc" | grep -qiE "tar archive|7-zip archive|Zip archive"; then
+                echo "[INFO] $(basename "$img_file") là file archive ($file_desc), đang giải nén nội dung..."
+                local arc_dir="${img_file}_extracted"
+                rm -rf "$arc_dir" && mkdir -p "$arc_dir"
+                7z x -y "$img_file" -o"$arc_dir" >/dev/null
+                rm -f "$img_file"
+
+                local inner_super=$(find "$arc_dir" -type f \( -iname "super" -o -iname "super.*" -o -iname "custom" -o -iname "custom.*" \) \
+                  ! -iname "*empty*" ! -iname "*.txt" ! -iname "*.sh" ! -iname "*.bat" ! -iname "*.apk" \
+                  -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+                if [ -n "$inner_super" ]; then
+                  mv -f "$inner_super" "$img_file"
+                  rm -rf "$arc_dir"
+                  continue
+                fi
+
+                local found_part=false
+                for p in system system_ext product mi_ext; do
+                  local p_file=$(find "$arc_dir" -type f \( -iname "${p}.img*" -o -iname "${p}_a.img*" -o -iname "${p}.zst" -o -iname "${p}_a.zst" \) | head -n 1)
+                  if [ -n "$p_file" ]; then
+                    mv -f "$p_file" "$out_dir/${p}.img"
+                    unwrap_single_image "$out_dir/${p}.img"
+                    found_part=true
+                  fi
+                done
+                rm -rf "$arc_dir"
+                if [ "$found_part" = true ]; then
+                  return 0
+                fi
+                echo "[ERROR] Không tìm thấy phân vùng hợp lệ bên trong archive!"
+                exit 1
+
+              else
+                break
+              fi
+            done
+
+            # Quét LP_METADATA_GEOMETRY_MAGIC (gDla / alDg) trong 64MB đầu tiên
+            local lp_offset=$(python3 -c 'import sys; data=open(sys.argv[1],"rb").read(67108864); offsets=[data.find(s) for s in (b"gDla",b"alDg") if data.find(s)!=-1]; print(min(offsets) if offsets else -1)' "$img_file")
+            echo "[INFO] LP metadata geometry offset: $lp_offset"
+            if [ "$lp_offset" -gt 4096 ]; then
+              local skip_bytes=$((lp_offset - 4096))
+              echo "[INFO] Cắt bỏ ${skip_bytes} bytes phần đầu để căn chuẩn super metadata..."
+              dd if="$img_file" of="${img_file}.fixed" bs=4M iflag=skip_bytes skip="$skip_bytes" status=none
+              rm -f "$img_file" && mv -f "${img_file}.fixed" "$img_file"
+            elif [ "$lp_offset" -eq -1 ]; then
+              echo "[INFO] Không thấy metadata super, xử lý như phân vùng đơn system.img..."
+              mv -f "$img_file" "$out_dir/system.img"
+              return 0
+            fi
+
+            if [ -x "$work_dir/bin/Linux/x86_64/lpunpack" ] && "$work_dir/bin/Linux/x86_64/lpunpack" "$img_file" "$out_dir" 2>/dev/null; then
+              echo "[INFO] Unpacked with native lpunpack."
+            else
+              echo "[INFO] Native lpunpack unavailable or rejected checksum, unpacking with fast_lpunpack.py..."
+              python3 /tmp/fast_lpunpack.py "$img_file" "$out_dir"
+            fi
+
+            rm -f "$img_file"
+            for i in "$out_dir"/*_a.img; do
+              [ -f "$i" ] && mv -f "$i" "${i%_a.img}.img"
+            done
+          }
+
+          # Xử lý danh sách file super/custom (1 file đơn lẻ hoặc nhiều file chia nhỏ .0/.1/.001/.aa)
+          handle_super_entries() {
+            local zip_file="$1"
+            local entries_text="$2"
+            local out_dir="$3"
+
+            local count=$(echo "$entries_text" | grep -c . || true)
+            echo "[INFO] Tìm thấy ${count} file super/custom trong gói ROM:"
+            echo "$entries_text"
+
+            # Trích xuất sẵn các script/installer trong zip phòng trường hợp custom.img bị mã hóa OpenSSL
+            extract_scripts_from_zip "$zip_file" "/tmp/rom_scripts"
+
+            if [ "$count" -eq 1 ]; then
+              local single_entry=$(echo "$entries_text" | head -n 1)
+              rm -rf build/baserom/super_stage && mkdir -p build/baserom/super_stage
+              extract_entry_from_zip "$zip_file" "$single_entry" "build/baserom/super_stage"
+              rm -f "$zip_file"
+              local extracted_file=$(find build/baserom/super_stage -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+              if [ -z "$extracted_file" ] || [ ! -f "$extracted_file" ]; then
+                echo "[ERROR] Không tìm thấy file sau khi giải nén $single_entry!"
+                exit 1
+              fi
+              mv -f "$extracted_file" "build/baserom/super.img"
+              rm -rf build/baserom/super_stage
+              process_super_image "build/baserom/super.img" "$out_dir"
+            else
+              echo "[INFO] Phát hiện bộ file chia nhỏ (${count} phần), đang trích xuất và ghép..."
+              rm -rf build/baserom/split_super && mkdir -p build/baserom/split_super
+              while IFS= read -r entry; do
+                [ -z "$entry" ] && continue
+                extract_entry_from_zip "$zip_file" "$entry" "build/baserom/split_super"
+              done <<< "$entries_text"
+              rm -f "$zip_file"
+
+              mapfile -t split_files < <(find build/baserom/split_super -maxdepth 1 -type f | sort -V)
+              local first_part="${split_files[0]}"
+              local first_magic=$(head -c 16 "$first_part" | od -An -tx1 | tr -d " \n")
+              echo "[INFO] First split part: $(basename "$first_part") | magic=${first_magic:0:16}"
+
+              if [[ "$first_magic" == 3aff26ed* ]] || file -b "$first_part" | grep -qi "Android sparse image"; then
+                echo "[INFO] Ghép các file Android sparse bằng simg2img..."
+                /usr/bin/simg2img "${split_files[@]}" "build/baserom/super.img"
+                rm -rf build/baserom/split_super
+                process_super_image "build/baserom/super.img" "$out_dir"
+              elif [[ "$first_magic" == 377abcaf271c* ]] || [[ "$first_part" =~ \.001$ && "$(7z t "$first_part" >/dev/null 2>&1; echo $?)" -eq 0 ]]; then
+                echo "[INFO] Giải nén archive đa phần bằng 7z từ $(basename "$first_part")..."
+                rm -rf build/baserom/split_out && mkdir -p build/baserom/split_out
+                7z x -y "$first_part" -obuild/baserom/split_out >/dev/null
+                rm -rf build/baserom/split_super
+                local biggest=$(find build/baserom/split_out -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+                mv -f "$biggest" "build/baserom/super.img"
+                rm -rf build/baserom/split_out
+                process_super_image "build/baserom/super.img" "$out_dir"
+              else
+                echo "[INFO] Ghép nối nhị phân (cat) ${#split_files[@]} phần vào super.img..."
+                cat "${split_files[@]}" > "build/baserom/super.img"
+                rm -rf build/baserom/split_super
+                process_super_image "build/baserom/super.img" "$out_dir"
+              fi
+            fi
+          }
+
+          # 1. Bộ tải đa năng tốc độ cao
+          download_universal_rom() {
+            local url="$1"
+            echo "[INFO] Đang xử lý link tải: $url"
+
+            if [[ "$url" =~ huggingface\.co ]]; then
+              echo "[INFO] Nhận diện link Hugging Face..."
+              local hf_url="${url/\/blob\///resolve/}"
+              local raw_name=$(basename "${hf_url%%\?*}")
+              local hf_name=$(python3 -c 'import urllib.parse, sys; print(urllib.parse.unquote(sys.argv[1]))' "$raw_name")
+              [ -z "$hf_name" ] && hf_name="rom_hf.zip"
+
+              local final_url="$hf_url"
+              if [ -n "$HF_TOKEN" ]; then
+                echo "[INFO] Sử dụng HF_TOKEN để xác thực Hugging Face..."
+                final_url=$(python3 - "$hf_url" "$HF_TOKEN" << 'PYEOF'
+          import sys, urllib.request, urllib.parse
+
+          url, token = sys.argv[1], sys.argv[2]
+
+          class SafeRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new_req:
+                      new_host = urllib.parse.urlparse(new_req.full_url).hostname or ""
+                      if not new_host.endswith("huggingface.co") and "Authorization" in new_req.headers:
+                          new_req.remove_header("Authorization")
+                  return new_req
+
+          opener = urllib.request.build_opener(SafeRedirect())
+          req = urllib.request.Request(url, method="HEAD", headers={"Authorization": f"Bearer {token}", "User-Agent": "Mozilla/5.0"})
+          try:
+              with opener.open(req, timeout=30) as resp:
+                  print(resp.geturl())
+          except Exception:
+              print(url)
+          PYEOF
+                )
+              fi
+
+              echo "[INFO] Tải từ Hugging Face bằng aria2c 16 luồng -> ${hf_name}"
+              if ! aria2c -x 16 -s 16 -k 1M --file-allocation=none --max-tries=5 --retry-wait=3 \
+                -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" -o "$hf_name" -d "$work_dir" "$final_url"; then
+                echo "[WARN] aria2c gặp lỗi, chuyển sang tải dự phòng bằng curl..."
+                if [ -n "$HF_TOKEN" ]; then
+                  curl -fSL --retry 3 -H "Authorization: Bearer $HF_TOKEN" -o "$work_dir/$hf_name" "$hf_url"
+                else
+                  curl -fSL --retry 3 -o "$work_dir/$hf_name" "$hf_url"
+                fi
+              fi
+              baserom="$work_dir/$hf_name"
+
+            elif [[ "$url" =~ drive\.(usercontent\.)?google\.com ]]; then
+              if [[ "$url" =~ /folders/ ]]; then
+                /usr/bin/python3 -m gdown --folder "$url" -O "$work_dir/"
+              else
+                local file_id=$(python3 -c 'import re, sys; m=re.search(r"(?:id=|/d/)([a-zA-Z0-9_-]{20,})", sys.argv[1]); print(m.group(1) if m else "")' "$url")
+                local gd_ok=false
+
+                if [ -n "$file_id" ] && [ -n "$RCLONE_CONF" ]; then
+                  echo "[INFO] Thử tải Google Drive qua Rclone OAuth (ID: $file_id)..."
+                  command -v rclone >/dev/null 2>&1 || curl -fsSL https://rclone.org/install.sh | bash >/dev/null
+                  mkdir -p /tmp/rclone_cfg
+                  printf '%s' "$RCLONE_CONF" | tr -d '\r\n ' | base64 -d > /tmp/rclone_cfg/rclone.conf
+                  local remote_name="gdrive:"
+                  if ! rclone listremotes --config /tmp/rclone_cfg/rclone.conf | grep -q "^gdrive:$"; then
+                    remote_name=$(rclone listremotes --config /tmp/rclone_cfg/rclone.conf | head -n 1)
+                  fi
+                  if [ -n "$remote_name" ] && rclone backend copyid "$remote_name" "$file_id" "$work_dir/" --config /tmp/rclone_cfg/rclone.conf --drive-acknowledge-abuse -v; then
+                    gd_ok=true
+                  fi
+                  rm -rf /tmp/rclone_cfg
+                fi
+
+                if [ "$gd_ok" = false ]; then
+                  if [ -n "$file_id" ]; then
+                    echo "[INFO] Tải Google Drive 16 luồng qua drive.usercontent + aria2c (ID: $file_id)..."
+                    local base_gd="https://drive.usercontent.google.com/download?id=${file_id}&export=download&confirm=t"
+                    local head_chunk=$(curl -sL -c /tmp/gd_cookies.txt -A "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" "$base_gd" | head -c 65536 | tr -d '\0')
+                    local uuid_val=$(echo "$head_chunk" | grep -oE 'name="uuid" value="[^"]+"' | head -n 1 | cut -d'"' -f4)
+                    local dl_url="$base_gd"
+                    [ -n "$uuid_val" ] && dl_url="${dl_url}&uuid=${uuid_val}"
+                    aria2c -x 16 -s 16 -k 1M --load-cookies=/tmp/gd_cookies.txt -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --content-disposition "$dl_url" -d "$work_dir" \
+                      || /usr/bin/python3 -m gdown --fuzzy "$url" -O "$work_dir/"
+                  else
+                    /usr/bin/python3 -m gdown --fuzzy "$url" -O "$work_dir/"
+                  fi
+                fi
+              fi
+
+            elif [[ "$url" =~ pixeldrain\.com/(u|l)/([a-zA-Z0-9]+) ]]; then
+              local type="${BASH_REMATCH[1]}"
+              local id="${BASH_REMATCH[2]}"
+              if [[ "$type" == "u" ]]; then
+                aria2c -x 16 -s 16 -k 1M --content-disposition "https://pixeldrain.com/api/file/${id}?download" -d "$work_dir"
+              else
+                aria2c -x 16 -s 16 -k 1M --content-disposition "https://pixeldrain.com/api/list/${id}/zip" -d "$work_dir"
+              fi
+            elif [[ "$url" =~ gofile\.io/d/([a-zA-Z0-9]+) ]]; then
+              local token=$(curl -s -X POST "https://api.gofile.io/accounts" | jq -r ".data.token")
+              local dl_link=$(curl -s -H "Authorization: Bearer $token" "https://api.gofile.io/contents/${BASH_REMATCH[1]}?wt=4fd6sg89d7s6" | jq -r ".data.children | to_entries[0].value.link")
+              aria2c -x 16 -s 16 -k 1M --header="Cookie: accountToken=$token" --content-disposition "$dl_link" -d "$work_dir"
+            elif [[ "$url" =~ mediafire\.com ]]; then
+              local direct_mf=$(curl -sL "$url" | grep -oE "https://download[0-9]+\.mediafire\.com/[^\"]+" | head -n 1)
+              aria2c -x 16 -s 16 -k 1M --content-disposition "$direct_mf" -d "$work_dir"
+            elif [[ "$url" =~ sourceforge\.net ]]; then
+              aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "${url%/download}" -d "$work_dir"
+            else
+              if [ -f "$work_dir/bin/ddevice/getROM.sh" ]; then
+                sed "/# ==================== NHẬN DIỆN OS ====================/,\$d" "$work_dir/bin/ddevice/getROM.sh" > /tmp/download_only.sh
+                source /tmp/download_only.sh "$url" || aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$url" -d "$work_dir"
+              else
+                aria2c -x 16 -s 16 -k 1M --content-disposition -U "Mozilla/5.0" "$url" -d "$work_dir"
+              fi
+            fi
+          }
+
+          download_universal_rom "$INPUT_URL"
+
+          if [[ -z "$baserom" || ! -f "$baserom" ]]; then
+            baserom=$(find "$work_dir" -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.tgz" -o -iname "*.tar.gz" -o -iname "*.tar" -o -iname "*.bin" -o -iname "*.img" -o -iname "*.zst" -o -iname "*.lz4" -o -iname "*.xz" \) ! -name "magisk*" ! -name "twrp*" -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+          fi
+
+          if [[ ! -f "$baserom" ]] || head -c 512 "$baserom" | grep -qiE "<!DOCTYPE html|<html"; then
+            echo "[ERROR] Tải ROM thất bại hoặc link trả về trang HTML (kiểm tra quyền truy cập/HF_TOKEN/quota)!"
+            exit 1
+          fi
+
+          if file "$baserom" | grep -qiE "Zip archive|7-zip archive"; then
+            case "$baserom" in
+              *.zip|*.ZIP|*.7z|*.7Z) ;;
+              *) mv -f "$baserom" "${baserom}.zip"; baserom="${baserom}.zip" ;;
+            esac
+          fi
+
+          echo "[INFO] File ROM đã tải: $baserom ($(du -h "$baserom" | cut -f1)) | $(file -b "$baserom")"
+
+          rm -rf build/baserom/ /tmp/rom_scripts/
+          mkdir -p build/baserom/images/ /tmp/rom_scripts/
+
+          # 2. Giải nén đa định dạng ROM (Fastboot .tgz, payload.bin, raw/compressed .img, OTA/Custom/Hybrid .zip/.7z)
+          if [[ "$baserom" =~ \.(tgz|tar\.gz|tar)$ ]]; then
+            echo "[INFO] Extracting Tar/Fastboot ROM..."
+            tar -xf "$baserom" -C build/baserom/
+            rm -f "$baserom"
+            find build/baserom/ -maxdepth 3 -type f ! -name "*.img*" ! -name "*.bin" ! -name "*.zst*" ! -name "*.7z*" -exec cp -f {} /tmp/rom_scripts/ \; 2>/dev/null || true
+            super_img=$(find build/baserom/ -type f \( -iname "super" -o -iname "super.*" -o -iname "custom" -o -iname "custom.*" \) \
+              ! -iname "*empty*" ! -iname "*.txt" ! -iname "*.sh" ! -iname "*.bat" ! -iname "*.apk" \
+              -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+            if [ -n "$super_img" ]; then
+              mv -f "$super_img" "build/baserom/super.img"
+              process_super_image "build/baserom/super.img" "build/baserom/images"
+            else
+              for p in system system_ext product mi_ext; do
+                pf=$(find build/baserom/ -type f \( -iname "${p}.img*" -o -iname "${p}_a.img*" -o -iname "${p}.zst" -o -iname "${p}_a.zst" \) | head -n 1)
+                if [ -n "$pf" ]; then
+                  mv -f "$pf" "build/baserom/images/${p}.img"
+                  unwrap_single_image "build/baserom/images/${p}.img"
+                fi
+              done
+            fi
+
+          elif [[ "$baserom" =~ \.bin$ ]] && head -c 4 "$baserom" | grep -q "CrAU"; then
+            echo "[INFO] Extracting direct payload.bin..."
+            payload-extract extract -o build/baserom/images/ "$baserom"
+            rm -f "$baserom"
+
+          elif [[ "$baserom" =~ \.(img|zst|lz4|xz|gz|bz2)$ ]] && ! file -b "$baserom" | grep -qiE "Zip archive|7-zip archive"; then
+            echo "[INFO] Processing direct super/custom/partition image..."
+            mv -f "$baserom" "build/baserom/target.img"
+            process_super_image "build/baserom/target.img" "build/baserom/images"
+
+          else
+            zip_list=$(unzip -Z1 "$baserom" 2>/dev/null | tr -d '\r' || 7z l -slt "$baserom" | grep "^Path = " | sed "s/^Path = //" | tr -d '\r')
+
+            # Lọc danh sách các file super/custom (mọi đuôi: super, super.zst, super.img, super.img.zst, super.7z, super.img.0, custom.img...)
+            super_entries=$(echo "$zip_list" | grep -iE "(^|/)(super|custom)(_a)?([._-][^/]+)?$" \
+              | grep -viE "(super_empty|empty|/\s*$|\.(txt|sh|bat|cmd|exe|dll|apk|xml|json|md5|sha1|sha256|sig|prop|cfg|ini|log|py)$)" || true)
+
+            if echo "$zip_list" | grep -qiE "(^|/)payload\.bin$"; then
+              payload_entry=$(echo "$zip_list" | grep -iE "(^|/)payload\.bin$" | head -n 1)
+              extract_entry_from_zip "$baserom" "$payload_entry" "build/baserom"
+              rm -f "$baserom"
+              payload_file=$(find build/baserom/ -maxdepth 2 -iname "payload.bin" | head -n 1)
+              payload-extract extract -o build/baserom/images/ "$payload_file"
+              rm -f "$payload_file"
+
+            elif echo "$zip_list" | grep -qiE "\.new\.dat(\.br)?$"; then
+              echo "[INFO] Extracting new.dat / new.dat.br..."
+              7z x -y "$baserom" -obuild/baserom >/dev/null
+              rm -f "$baserom"
+              for part in system system_ext product mi_ext; do
+                if [ -f "build/baserom/${part}.new.dat.br" ]; then
+                  brotli -d "build/baserom/${part}.new.dat.br"
+                fi
+                if [ -f "build/baserom/${part}.new.dat" ] && [ -f "build/baserom/${part}.transfer.list" ]; then
+                  python3 "$work_dir/bin/Linux/x86_64/sdat2img.py" \
+                    "build/baserom/${part}.transfer.list" \
+                    "build/baserom/${part}.new.dat" \
+                    "build/baserom/images/${part}.img"
+                  rm -f "build/baserom/${part}.new.dat"
+                fi
+              done
+
+            elif [ -n "$super_entries" ]; then
+              handle_super_entries "$baserom" "$super_entries" "build/baserom/images"
+
+            elif echo "$zip_list" | grep -qiE "(^|/)(system|product|system_ext|mi_ext)(_a)?(\.img)?(\.(zst|lz4|xz|gz|bz2|7z|bin))?$"; then
+              echo "[INFO] Phát hiện các file phân vùng trực tiếp trong gói ROM..."
+              for p in system system_ext product mi_ext; do
+                part_entry=$(echo "$zip_list" | grep -iE "(^|/)${p}(_a)?(\.img)?(\.(zst|lz4|xz|gz|bz2|7z|bin))?$" | head -n 1 || true)
+                if [ -n "$part_entry" ]; then
+                  rm -rf build/baserom/part_stage && mkdir -p build/baserom/part_stage
+                  extract_entry_from_zip "$baserom" "$part_entry" "build/baserom/part_stage"
+                  pf=$(find build/baserom/part_stage -type f -printf "%s %p\n" | sort -nr | head -n 1 | cut -d" " -f2-)
+                  if [ -n "$pf" ] && [ -f "$pf" ]; then
+                    mv -f "$pf" "build/baserom/images/${p}.img"
+                    unwrap_single_image "build/baserom/images/${p}.img"
+                  fi
+                  rm -rf build/baserom/part_stage
+                fi
+              done
+              rm -f "$baserom"
+
+            else
+              echo "[ERROR] Định dạng gói ROM không hỗ trợ! Các file lớn / liên quan trong gói:"
+              echo "$zip_list" | grep -iE "super|custom|payload|system|product|mi_ext|\.dat|\.img|\.zst|\.7z|\.lz4|\.bin" | head -n 40
+              exit 1
+            fi
+          fi
+
+          rm -rf /tmp/rom_scripts/ /tmp/found_key.env
+
+          # Chỉ giữ lại các phân vùng chứa app hệ thống
+          find "$work_dir/build/baserom/images" -maxdepth 1 -name "*.img" \
+            ! -name "system.img" ! -name "system_ext.img" ! -name "product.img" ! -name "mi_ext.img" -delete
+
+          # 3. Bung các phân vùng hệ thống (EROFs / EXT4 / F2FS / 7z fallback)
+          for part in system system_ext product mi_ext; do
+            img_path="$work_dir/build/baserom/images/${part}.img"
+            bak_path="${img_path}.bak"
+            if [ -f "$img_path" ]; then
+              unwrap_single_image "$img_path"
+              echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1)) | $(file -b "$img_path")..."
+              ln -f "$img_path" "$bak_path" 2>/dev/null || cp -f --reflink=auto "$img_path" "$bak_path"
+
+              if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$work_dir/build/baserom/images/${part}" "$img_path" 2>/dev/null; then
+                echo "[OK] Extracted ${part} via fsck.erofs"
+              elif declare -f extract_partition >/dev/null 2>&1 && extract_partition "$img_path" "$work_dir/build/baserom/images"; then
+                echo "[OK] Extracted ${part} via extract_partition"
+              else
+                [ -f "$bak_path" ] && ! [ "$bak_path" -ef "$img_path" ] && mv -f "$bak_path" "$img_path"
+                rm -rf "$work_dir/build/baserom/images/${part}"
+                mkdir -p /mnt/rom_part "$work_dir/build/baserom/images/${part}"
+                umount /mnt/rom_part 2>/dev/null || true
+                modprobe erofs 2>/dev/null || true
+                modprobe f2fs 2>/dev/null || true
+                if mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
+                  cp -rf /mnt/rom_part/. "$work_dir/build/baserom/images/${part}/" || true
+                  umount /mnt/rom_part
+                  echo "[OK] Extracted ${part} via loop-mount"
+                else
+                  7z x -y "$img_path" -o"$work_dir/build/baserom/images/${part}" >/dev/null
+                  echo "[OK] Extracted ${part} via 7z"
+                fi
+              fi
+              rm -f "$img_path" "$bak_path"
+            fi
+          done
+          chmod -R a+rX "$work_dir/build/baserom/images"
+          EOF
+
+      - name: Build Language RRO Overlays
+        run: |
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.keep_cn_en }}" = "true" ]; then
+            EXTRA_FLAGS="--keep-cn-en"
+          fi
+          python3 scripts/build_lang_rro.py \
+            --rom-dir build/baserom/images \
+            --out-dir module_out/system/product/overlay \
+            --lang "${{ inputs.lang_code }}" \
+            --tools-dir /tmp/android_tools \
+            --report /tmp/rro_report.md \
+            $EXTRA_FLAGS
+
+      - name: Package Magisk / KernelSU Module
+        env:
+          ROM_TITLE: ${{ inputs.rom_title }}
+          LANG_CODE: ${{ inputs.lang_code }}
+          MOD_VER: ${{ inputs.module_version }}
+          BUILDER_NAME: ${{ inputs.builder_name }}
+        run: |
+          mkdir -p module_out/META-INF/com/google/android
+
+          SAFE_LANG=$(echo "${LANG_CODE}" | tr ',' '_' | tr -dc 'a-zA-Z0-9_' | tr '[:upper:]' '[:lower:]')
+          SAFE_TITLE=$(echo "${ROM_TITLE}" | tr ' ' '_' | tr -dc 'a-zA-Z0-9._-')
+          VER_CODE=$(date +'%Y%m%d%H')
+          cat << EOF > module_out/module.prop
+          id=hyperos_cn2global_lang_${SAFE_LANG}
+          name=HyperOS 4 Language Pack (${LANG_CODE^^}) - CN2Global RRO
+          version=${MOD_VER}
+          versionCode=${VER_CODE}
+          author=${BUILDER_NAME}
+          description=Gói RRO ngôn ngữ (${LANG_CODE}) trích xuất từ ${ROM_TITLE} cho HyperOS China.
+          EOF
+
+          cat << 'EOF' > module_out/META-INF/com/google/android/updater-script
+          #MAGISK
+          EOF
+
+          curl -fsSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
+            -o module_out/META-INF/com/google/android/update-binary
+          chmod +x module_out/META-INF/com/google/android/update-binary
+
+          cat << 'EOF' > module_out/customize.sh
+          ui_print "*********************************************"
+          ui_print "  HyperOS 4 Language RRO Pack (CN2Global)    "
+          ui_print "*********************************************"
+          ui_print "- Đang dọn dẹp resource & package cache..."
+          rm -rf /data/system/package_cache/* 2>/dev/null
+          rm -rf /data/resource-cache/* 2>/dev/null
+          set_perm_recursive "$MODPATH/system/product/overlay" 0 0 0755 0644
+          ui_print "- Hoàn tất! Hãy khởi động lại máy để áp dụng."
+          EOF
+
+          ARCHIVE_NAME="HyperOS4-Lang-${SAFE_LANG^^}-${SAFE_TITLE}-${MOD_VER}.zip"
+          rm -f module_out/system/product/overlay/*.idsig
+
+          (cd module_out && zip -r9 "../${ARCHIVE_NAME}" .)
+          ARCHIVE_SIZE=$(du -h "${ARCHIVE_NAME}" | cut -f1)
+          TAG_NAME="Lang_${SAFE_LANG^^}_${MOD_VER}_$(date +'%Y%m%d_%H%M')"
+          RELEASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG_NAME}"
+          DIRECT_DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/${ARCHIVE_NAME}"
+
+          {
+            echo "ARCHIVE_NAME=${ARCHIVE_NAME}"
+            echo "ARCHIVE_SIZE=${ARCHIVE_SIZE}"
+            echo "TAG_NAME=${TAG_NAME}"
+            echo "RELEASE_URL=${RELEASE_URL}"
+            echo "DIRECT_DL_URL=${DIRECT_DL_URL}"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: "HyperOS Lang (${{ inputs.lang_code }}) - ${{ inputs.rom_title }} (${{ inputs.module_version }})"
+          body_path: /tmp/rro_report.md
+          files: |
+            ${{ env.ARCHIVE_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Module to Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE_NAME }}
+          path: ${{ env.ARCHIVE_NAME }}
+          retention-days: 7
+
+      - name: Print Download Link & Report to Summary
+        run: |
+          {
+            echo "## Build thành công — Tải xuống Module"
+            echo ""
+            echo "| Thông tin | Chi tiết |"
+            echo "| :--- | :--- |"
+            echo "| **File Module** | \`${{ env.ARCHIVE_NAME }}\` (${{ env.ARCHIVE_SIZE }}) |"
+            echo "| **Ngôn ngữ** | \`${{ inputs.lang_code }}\` |"
+            echo "| **ROM nguồn** | \`${{ inputs.rom_title }}\` |"
+            echo "| **Tải trực tiếp (.zip)** | [Bấm để tải ngay](${{ env.DIRECT_DL_URL }}) |"
+            echo "| **Trang GitHub Release** | [${{ env.TAG_NAME }}](${{ env.RELEASE_URL }}) |"
+            echo ""
+            echo "---"
+            cat /tmp/rro_report.md
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::notice title=Build thành công::Tải module tại: ${{ env.DIRECT_DL_URL }}"
+
+      - name: Send Telegram Notification (Optional)
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
+            MSG="✅ <b>Build HyperOS Language RRO thành công!</b>%0A"
+            MSG+="📦 <b>File:</b> <code>${{ env.ARCHIVE_NAME }}</code> (${{ env.ARCHIVE_SIZE }})%0A"
+            MSG+="🌐 <b>Ngôn ngữ:</b> <code>${{ inputs.lang_code }}</code>%0A"
+            MSG+="📱 <b>ROM nguồn:</b> <code>${{ inputs.rom_title }}</code>%0A%0A"
+            MSG+="⬇️ <a href=\"${{ env.DIRECT_DL_URL }}\">Tải trực tiếp (.zip)</a>%0A"
+            MSG+="🔗 <a href=\"${{ env.RELEASE_URL }}\">Mở trang GitHub Release</a>"
+
+            curl -fsSL -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" \
+              -d "parse_mode=HTML" \
+              -d "disable_web_page_preview=true" \
+              -d "text=${MSG}" >/dev/null
+            echo "[INFO] Đã gửi thông báo về Telegram."
+          else
+            echo "[INFO] Bỏ qua Telegram (chưa cấu hình TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID)."
+          fi
