@@ -33,11 +33,13 @@ jobs:
           remove-haskell: 'true'
 
       - name: Clean All Unused file, application
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           docker rmi `docker images -q` || true
-          sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell php* || true
+          sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell || true
           sudo apt-get -y autoremove --purge || true
-          sudo rm -rf /usr/share/dotnet /etc/php /usr/local/lib/android || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android || true
           sudo apt-get -y autoclean && sudo apt-get clean
 
       - name: Checkout repository
@@ -47,12 +49,25 @@ jobs:
         run: sudo timedatectl set-timezone Asia/Ho_Chi_Minh
 
       - name: Install Dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo rm -f /var/lib/dpkg/info/mysql*
+          sudo rm -f /var/lib/dpkg/info/mysql* /var/lib/dpkg/info/php*
+          sudo dpkg --remove --force-remove-reinstreq php8.5-fpm 2>/dev/null || true
+          sudo apt-get -f install -y || true
           sudo dpkg --configure -a || true
+
           sudo bash setup.sh
+
+          # Dọn dẹp lại nếu setup.sh có kéo theo gói PHP bị lỗi cấu hình
+          sudo rm -f /var/lib/dpkg/info/php*
+          sudo dpkg --remove --force-remove-reinstreq php8.5-fpm 2>/dev/null || true
+          sudo dpkg --configure -a || true
+
           sudo apt-get update -y
-          sudo apt-get install -y xmlstarlet aapt zipalign p7zip-full libc++1 libc++abi1 unzip aria2 zstd brotli file android-sdk-libsparse-utils
+          sudo apt-get install -y --no-install-recommends \
+            xmlstarlet aapt zipalign p7zip-full libc++1 libc++abi1 \
+            unzip aria2 zstd brotli file android-sdk-libsparse-utils
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libc++.so.1 /usr/lib/x86_64-linux-gnu/libc++.so 2>/dev/null || true
           sudo ldconfig
           sudo chmod -R 777 bin/ *.sh
