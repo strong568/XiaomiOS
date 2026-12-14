@@ -21,7 +21,7 @@ rm -rf "$extract_dir"
 mkdir -p "$extract_dir"
 mkdir -p "$output_dir"
 
-# 1. Danh sách file cơ sở cần lấy
+# 1. Danh sách file / thư mục cơ sở cần lấy
 declare -A FILES_TO_COPY=(
     ["system/framework/framework.jar"]="system/framework/framework.jar"
     ["system/framework/services.jar"]="system/framework/services.jar"
@@ -31,6 +31,8 @@ declare -A FILES_TO_COPY=(
     ["system_ext/etc/build.prop"]="system_ext/etc/build.prop"
     ["system_ext/etc/cust_prop_white_keys_list"]="system_ext/etc/cust_prop_white_keys_list"
     ["product/etc/build.prop"]="product/etc/build.prop"
+    ["product/etc/device_features"]="product/etc/device_features"
+    ["product/etc/displayconfig"]="product/etc/displayconfig"
 )
 
 # 2. Tự động quét và nạp toàn bộ vendor/etc/fstab.* vào mảng
@@ -44,26 +46,32 @@ if [ -d "$VENDOR_ETC_DIR" ]; then
     done
 fi
 
-# 3. Tiến hành sao chép các file
+# 3. Tiến hành sao chép các file / thư mục
 for rel_path in "${!FILES_TO_COPY[@]}"; do
     src_file="$base_img_dir/$rel_path"
     dest_file="$extract_dir/$rel_path"
 
-    # Kiểm tra trường hợp phân vùng lồng (system/system/... hoặc system_ext/system_ext/...)
-    if [ ! -f "$src_file" ]; then
-        if [[ "$rel_path" == system/* ]] && [ -f "$base_img_dir/system/$rel_path" ]; then
+    # Kiểm tra trường hợp phân vùng lồng (system/system/..., system_ext/system_ext/..., product/product/...)
+    if [ ! -e "$src_file" ]; then
+        if [[ "$rel_path" == system/* ]] && [ -e "$base_img_dir/system/$rel_path" ]; then
             src_file="$base_img_dir/system/$rel_path"
-        elif [[ "$rel_path" == system_ext/* ]] && [ -f "$base_img_dir/system_ext/$rel_path" ]; then
+        elif [[ "$rel_path" == system_ext/* ]] && [ -e "$base_img_dir/system_ext/$rel_path" ]; then
             src_file="$base_img_dir/system_ext/$rel_path"
+        elif [[ "$rel_path" == product/* ]] && [ -e "$base_img_dir/product/$rel_path" ]; then
+            src_file="$base_img_dir/product/$rel_path"
         fi
     fi
 
-    if [ -f "$src_file" ]; then
+    if [ -d "$src_file" ]; then
+        mkdir -p "$(dirname "$dest_file")"
+        cp -rf "$src_file/." "$dest_file/" 2>/dev/null || cp -rf "$src_file" "$dest_file"
+        echo "[FOUND DIR] -> $rel_path"
+    elif [ -f "$src_file" ]; then
         mkdir -p "$(dirname "$dest_file")"
         cp -f "$src_file" "$dest_file"
         echo "[FOUND] -> $rel_path"
     else
-        echo "[WARNING] Không tìm thấy file: $src_file"
+        echo "[WARNING] Không tìm thấy: $src_file"
     fi
 done
 
@@ -86,7 +94,7 @@ if [ -d "$extract_dir" ] && [ "$(ls -A "$extract_dir")" ]; then
     rm -rf "$extract_dir"
 
     echo "[SUCCESS] Đã nén thành công: $output_dir/$zip_name"
-    
+
     # Xuất biến ra GitHub Env (phân theo nhãn để không ghi đè nhau)
     if [ -n "$GITHUB_ENV" ]; then
         echo "DUMP_${TAG_UPPER}_PATH=$output_dir/$zip_name" >> "$GITHUB_ENV"
