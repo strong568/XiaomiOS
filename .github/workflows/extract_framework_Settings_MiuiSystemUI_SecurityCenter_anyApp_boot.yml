@@ -92,7 +92,6 @@ jobs:
           sudo timedatectl set-timezone Asia/Ho_Chi_Minh
           export DEBIAN_FRONTEND=noninteractive
 
-          # Tắt man-db và initramfs trigger để tăng tốc apt-get lên gấp 3-4 lần
           echo "set man-db/auto-update false" | sudo debconf-communicate
           sudo dpkg-reconfigure -f noninteractive man-db || true
           sudo ln -sf /bin/true /usr/local/sbin/update-initramfs
@@ -201,6 +200,31 @@ jobs:
           source "$work_dir/functions.sh"
           baserom=""
 
+          VENDOR_FAIL_LOG="/tmp/vendor_fail.log"
+          rm -f "$VENDOR_FAIL_LOG"
+
+          log_vendor_fail() {
+            local stage="$1"
+            local img_file="$2"
+            {
+              echo "=========================================="
+              echo "[TIMESTAMP] $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+              echo "[STAGE] $stage"
+              echo "[IMG_PATH] $img_file"
+              ls -lh "$img_file" 2>&1 || true
+              echo -n "[FILE_CMD] "
+              file "$img_file" 2>&1 || true
+              echo -n "[HEX_0x000_32B] "
+              dd if="$img_file" bs=1 skip=0 count=32 2>/dev/null | od -An -tx1 | tr -s ' ' || true
+              echo -n "[HEX_0x400_16B_EROFS] "
+              dd if="$img_file" bs=1 skip=1024 count=16 2>/dev/null | od -An -tx1 | tr -s ' ' || true
+              echo -n "[HEX_0x438_8B_EXT4] "
+              dd if="$img_file" bs=1 skip=1080 count=8 2>/dev/null | od -An -tx1 | tr -s ' ' || true
+              echo "[DIR_IMAGES]"
+              ls -lh "$work_dir/build/baserom/images" 2>&1 || true
+            } | tee -a "$VENDOR_FAIL_LOG"
+          }
+
           BOOT_STAGE="/tmp/boot_imgs_stage"
           rm -rf "$BOOT_STAGE"
           mkdir -p "$BOOT_STAGE"
@@ -307,7 +331,6 @@ jobs:
             done
           }
 
-          # 1. Bộ tải đa năng tốc độ cao
           download_universal_rom() {
             local url="$1"
             echo "[INFO] Đang xử lý link tải: $url"
@@ -434,7 +457,6 @@ jobs:
           rm -rf build/baserom/
           mkdir -p build/baserom/images/ "$work_dir/bin/ddevice"
 
-          # 2. Giải nén theo định dạng ROM
           if [[ "$baserom" =~ \.(tgz|tar\.gz)$ ]]; then
               echo "[INFO] Extracting Fastboot ROM (.tgz/.tar.gz)..."
               tar -xzf "$baserom" -C build/baserom/
@@ -523,35 +545,65 @@ jobs:
           # 3. Bung các phân vùng cần thiết
           for part in system system_ext product vendor; do
               img_path="$work_dir/build/baserom/images/${part}.img"
-              bak_path="${img_path}.bak"
+              bak_path="$work_dir/build/baserom/images/${part}.img.bak"
+              out_part_dir="$work_dir/build/baserom/images/${part}"
+
               if [ -f "$img_path" ]; then
                   echo "[INFO] Unpacking ${part}.img ($(du -h "$img_path" | cut -f1))..."
-                  ln -f "$img_path" "$bak_path"
-                  if ! ( extract_partition "$img_path" "$work_dir/build/baserom/images" ); then
+                  cp -f "$img_path" "$bak_path"
+
+                  if ( extract_partition "$img_path" "$work_dir/build/baserom/images" ); then
+                      rm -f "$img_path" "$bak_path"
+                  else
                       echo "[WARNING] extract_partition failed for ${part}.img, restoring backup and trying fallback..."
+                      rm -f "$img_path"
                       mv -f "$bak_path" "$img_path"
-                      file "$img_path" || true
-                      rm -rf "$work_dir/build/baserom/images/${part}"
-                      mkdir -p /mnt/rom_part
+                      if [ "$part" == "vendor" ]; then
+                        log_vendor_fail "extract_partition_failed" "$img_path"
+                      fi
+
+                      rm -rf "$out_part_dir"
+                      mkdir -p "$out_part_dir" /mnt/rom_part
                       umount /mnt/rom_part 2>/dev/null || true
                       modprobe erofs 2>/dev/null || true
                       modprobe f2fs 2>/dev/null || true
-                      if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$work_dir/build/baserom/images/${part}" "$img_path" 2>/dev/null; then
+
+                      fallback_ok=false
+                      if command -v fsck.erofs >/dev/null 2>&1 && fsck.erofs --extract="$out_part_dir" "$img_path" >> "$VENDOR_FAIL_LOG" 2>&1; then
                           echo "[INFO] Fallback fsck.erofs extracted ${part}.img successfully."
-                      elif mount -o loop,ro "$img_path" /mnt/rom_part 2>/dev/null; then
-                          mkdir -p "$work_dir/build/baserom/images/${part}"
-                          cp -rf /mnt/rom_part/. "$work_dir/build/baserom/images/${part}/" || true
-                          umount /mnt/rom_part
+                          fallback_ok=true
+                      elif mount -o loop,ro "$img_path" /mnt/rom_part >> "$VENDOR_FAIL_LOG" 2>&1; then
+                          cp -rf /mnt/rom_part/. "$out_part_dir/" >> "$VENDOR_FAIL_LOG" 2>&1 || true
+                          umount /mnt/rom_part 2>/dev/null || true
                           echo "[INFO] Fallback loop-mount extracted ${part}.img successfully."
-                      else
-                          mkdir -p "$work_dir/build/baserom/images/${part}"
-                          7z x -y "$img_path" -o"$work_dir/build/baserom/images/${part}"
+                          fallback_ok=true
+                      elif 7z x -y "$img_path" -o"$out_part_dir" >> "$VENDOR_FAIL_LOG" 2>&1; then
+                          echo "[INFO] Fallback 7z extracted ${part}.img successfully."
+                          fallback_ok=true
                       fi
+
+                      if [ "$fallback_ok" = false ] || [ -z "$(ls -A "$out_part_dir" 2>/dev/null)" ]; then
+                          if [ "$part" == "vendor" ]; then
+                            log_vendor_fail "all_fallbacks_failed" "$img_path"
+                          fi
+                          echo "[ERROR] Không thể bung ${part}.img."
+                          exit 1
+                      fi
+
+                      rm -f "$img_path" "$bak_path"
                   fi
-                  rm -f "$img_path" "$bak_path"
               fi
           done
           EOF
+
+      - name: Upload Vendor Fail Log (If Exists)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor_fail_log
+          path: /tmp/vendor_fail.log
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Extract Framework
         run: |
