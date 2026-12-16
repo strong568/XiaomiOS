@@ -25,6 +25,8 @@ mkdir -p "$output_dir"
 declare -A FILES_TO_COPY=(
     ["system/framework/framework.jar"]="system/framework/framework.jar"
     ["system/framework/services.jar"]="system/framework/services.jar"
+    ["system/etc/selinux/plat_sepolicy.cil"]="system/etc/selinux/plat_sepolicy.cil"
+    ["system/etc/selinux/plat_file_contexts"]="system/etc/selinux/plat_file_contexts"    
     ["system/build.prop"]="system/build.prop"
     ["system_ext/framework/miui-framework.jar"]="system_ext/framework/miui-framework.jar"
     ["system_ext/framework/miui-services.jar"]="system_ext/framework/miui-services.jar"
