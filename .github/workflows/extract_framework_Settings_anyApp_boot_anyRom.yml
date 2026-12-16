@@ -328,11 +328,36 @@ jobs:
             done
           }
 
+          GD_COOKIE_FILE=""
+          prepare_gdrive_cookies() {
+            [ -n "$GDRIVE_COOKIES" ] || return 0
+            local raw_cookie="/tmp/gd_cookies_raw.txt"
+            if printf '%s' "$GDRIVE_COOKIES" | grep -q "google\.com"; then
+              printf '%s\n' "$GDRIVE_COOKIES" > "$raw_cookie"
+            else
+              printf '%s' "$GDRIVE_COOKIES" | tr -d '\r\n ' | base64 -d > "$raw_cookie" 2>/dev/null || true
+            fi
+            if [ -s "$raw_cookie" ] && python3 -c 'import http.cookiejar, sys; cj=http.cookiejar.MozillaCookieJar(); cj.load(sys.argv[1], ignore_discard=True, ignore_expires=True)' "$raw_cookie" 2>/dev/null; then
+              GD_COOKIE_FILE="$raw_cookie"
+              echo "[INFO] Đã nạp GDRIVE_COOKIES hợp lệ (định dạng Netscape)."
+            else
+              echo "[WARN] GDRIVE_COOKIES không đúng chuẩn Netscape hoặc rỗng, sẽ tải không dùng cookies."
+              rm -f "$raw_cookie"
+            fi
+          }
+
           run_gdown() {
             if ! python3 -c "import gdown" 2>/dev/null; then
-              pip3 install --break-system-packages --no-cache-dir -q gdown || pip3 install --no-cache-dir -q gdown
+              pip3 install --root-user-action=ignore --break-system-packages --no-cache-dir -q gdown || pip3 install --root-user-action=ignore --no-cache-dir -q gdown
             fi
-            python3 -m gdown "$@"
+            if [ -n "$GD_COOKIE_FILE" ] && [ -f "$GD_COOKIE_FILE" ]; then
+              python3 -m gdown --cookies "$GD_COOKIE_FILE" "$@" || {
+                echo "[WARN] Tải kèm cookies thất bại, thử lại không dùng cookies..."
+                python3 -m gdown --no-cookies "$@"
+              }
+            else
+              python3 -m gdown "$@"
+            fi
           }
 
           download_universal_rom() {
@@ -341,14 +366,7 @@ jobs:
 
             if [[ "$url" =~ drive\.(usercontent\.)?google\.com ]]; then
               echo "[INFO] Nhận diện link Google Drive..."
-              if [ -n "$GDRIVE_COOKIES" ]; then
-                mkdir -p "$HOME/.cache/gdown"
-                if printf '%s' "$GDRIVE_COOKIES" | grep -q "google\.com"; then
-                  printf '%s\n' "$GDRIVE_COOKIES" > "$HOME/.cache/gdown/cookies.txt"
-                else
-                  printf '%s' "$GDRIVE_COOKIES" | tr -d '\r\n ' | base64 -d > "$HOME/.cache/gdown/cookies.txt" 2>/dev/null || true
-                fi
-              fi
+              prepare_gdrive_cookies
 
               if [[ "$url" =~ /folders/ ]]; then
                 run_gdown --folder "$url" -O "$work_dir/"
@@ -383,9 +401,9 @@ jobs:
                 if [ "$gd_ok" = false ]; then
                   if [ -n "$file_id" ]; then
                     echo "[INFO] Tải qua gdown (ID: $file_id)..."
-                    run_gdown --fuzzy "https://drive.google.com/file/d/${file_id}/view" -O "$work_dir/"
+                    run_gdown "https://drive.google.com/file/d/${file_id}/view" -O "$work_dir/"
                   else
-                    run_gdown --fuzzy "$url" -O "$work_dir/"
+                    run_gdown "$url" -O "$work_dir/"
                   fi
                 fi
               fi
