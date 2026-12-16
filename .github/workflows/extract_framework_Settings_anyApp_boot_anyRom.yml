@@ -1,4 +1,4 @@
-name: Extract Framework Settings anyApp boot vendor_boot ... aosp AnyRom
+name: Extract Framework Settings anyApp boot vendor_boot ... aosp oem AnyRom payload.bin
 
 on:
   workflow_dispatch:
