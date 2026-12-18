@@ -99,7 +99,7 @@ jobs:
           sudo $EAT apt-get install -y -qq --no-install-recommends \
             xmlstarlet aapt zipalign libarchive-tools \
             erofs-utils f2fs-tools libc++1 libc++abi1 aria2 \
-            zstd lz4 brotli p7zip-full android-sdk-libsparse-utils
+            zstd lz4 brotli xz-utils bzip2 p7zip-full android-sdk-libsparse-utils
 
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libc++.so.1 /usr/lib/x86_64-linux-gnu/libc++.so 2>/dev/null || true
           sudo ldconfig
@@ -114,29 +114,97 @@ jobs:
           LP_METADATA_GEOMETRY_MAGIC = 0x616c4467
           LP_METADATA_HEADER_MAGIC = 0x414C5030
           LP_SECTOR_SIZE = 512
-          TARGET_PARTS = {'system', 'system_a', 'system_ext', 'system_ext_a', 'product', 'product_a', 'vendor', 'vendor_a'}
+          VALID_BLOCK_SIZES = {512, 1024, 2048, 4096, 8192, 16384, 32768, 65536}
+          TARGET_PARTS = {
+              'system', 'system_a', 'system_b',
+              'system_ext', 'system_ext_a', 'system_ext_b',
+              'product', 'product_a', 'product_b',
+              'vendor', 'vendor_a', 'vendor_b',
+          }
+
+          def validate_geometry(f, g_off, file_size):
+              if g_off < 0 or g_off + 52 > file_size:
+                  return None
+              f.seek(g_off)
+              geom = f.read(52)
+              if len(geom) < 52:
+                  return None
+              magic, struct_size, max_meta_size, slot_count, logical_block_size = struct.unpack('<II32xIII', geom)
+              if magic != LP_METADATA_GEOMETRY_MAGIC:
+                  return None
+              if not (48 <= struct_size <= 4096):
+                  return None
+              if max_meta_size == 0 or max_meta_size > 16 * 1024 * 1024 or (max_meta_size % 512) != 0:
+                  return None
+              if not (1 <= slot_count <= 8):
+                  return None
+              if logical_block_size not in VALID_BLOCK_SIZES:
+                  return None
+
+              for delta, base_shift in ((8192, 4096), (4096, 8192)):
+                  base_meta = g_off + delta
+                  best_meta = None
+                  for k in range(slot_count * 2):
+                      cand = base_meta + k * max_meta_size
+                      if cand + 128 > file_size:
+                          break
+                      f.seek(cand)
+                      hdr = f.read(128)
+                      if len(hdr) < 128:
+                          break
+                      h_magic, maj, min_v, h_size = struct.unpack('<IHHI', hdr[:12])
+                      if h_magic != LP_METADATA_HEADER_MAGIC or h_size < 128 or h_size > 4096:
+                          continue
+                      p_off, p_num, p_ent = struct.unpack('<III', hdr[80:92])
+                      e_off, e_num, e_ent = struct.unpack('<III', hdr[92:104])
+                      super_base = g_off - base_shift if g_off >= base_shift else 0
+                      if p_num > 0 and e_num > 0 and p_ent >= 52 and e_ent >= 24:
+                          return (super_base, g_off, cand, max_meta_size, slot_count)
+                      if best_meta is None:
+                          best_meta = (super_base, g_off, cand, max_meta_size, slot_count)
+                  if best_meta is not None:
+                      return best_meta
+              return None
+
+          def find_lp_layout(f):
+              f.seek(0, os.SEEK_END)
+              file_size = f.tell()
+              for cand_off in (4096, 8192, 0):
+                  res = validate_geometry(f, cand_off, file_size)
+                  if res is not None:
+                      return res
+              scan_limit = min(file_size, 32 * 1024 * 1024)
+              f.seek(0)
+              data = f.read(scan_limit)
+              pos = 0
+              while True:
+                  idx = data.find(b'gDla', pos)
+                  if idx == -1:
+                      break
+                  res = validate_geometry(f, idx, file_size)
+                  if res is not None:
+                      return res
+                  pos = idx + 1
+              return None
 
           def unpack_super(img_path, out_dir):
               os.makedirs(out_dir, exist_ok=True)
               with open(img_path, 'rb') as f:
-                  f.seek(LP_PARTITION_RESERVED_BYTES)
-                  geom = f.read(4096)
-                  magic, struct_size, max_meta_size = struct.unpack('<II32xI', geom[:44])
-                  if magic != LP_METADATA_GEOMETRY_MAGIC:
-                      raise RuntimeError(f'Invalid geometry magic: {hex(magic)}')
+                  layout = find_lp_layout(f)
+                  if layout is None:
+                      samples = []
+                      for off in (0, 4096, 8192):
+                          f.seek(off)
+                          b = f.read(4)
+                          val = hex(struct.unpack('<I', b)[0]) if len(b) == 4 else 'EOF'
+                          samples.append(f'@{hex(off)}={val}')
+                      raise RuntimeError(f'No valid LpMetadataGeometry found ({", ".join(samples)})')
 
-                  base_meta = LP_PARTITION_RESERVED_BYTES + 4096 * 2
-                  meta_offset = None
-                  for candidate in (base_meta, base_meta + max_meta_size):
-                      f.seek(candidate)
-                      hdr = f.read(256)
-                      if len(hdr) >= 12 and struct.unpack('<I', hdr[:4])[0] == LP_METADATA_HEADER_MAGIC:
-                          meta_offset = candidate
-                          break
+                  super_base, g_off, meta_offset, max_meta_size, slot_count = layout
+                  print(f'[LPUNPACK] Layout: super_base={hex(super_base)}, geom={hex(g_off)}, meta={hex(meta_offset)}, slots={slot_count}')
 
-                  if meta_offset is None:
-                      raise RuntimeError('Could not find valid LpMetadataHeader magic')
-
+                  f.seek(meta_offset)
+                  hdr = f.read(256)
                   h_magic, maj, min_v, h_size = struct.unpack('<IHHI', hdr[:12])
                   tables_size = struct.unpack('<I', hdr[44:48])[0]
                   p_off, p_num, p_ent = struct.unpack('<III', hdr[80:92])
@@ -165,7 +233,7 @@ jobs:
                               num_sec, target_type, target_data = extents[e_idx]
                               size_bytes = num_sec * LP_SECTOR_SIZE
                               if target_type == 0:
-                                  f.seek(target_data * LP_SECTOR_SIZE)
+                                  f.seek(super_base + target_data * LP_SECTOR_SIZE)
                                   rem = size_bytes
                                   while rem > 0:
                                       chunk = f.read(min(rem, 16 * 1024 * 1024))
@@ -173,12 +241,20 @@ jobs:
                                           break
                                       out_f.write(chunk)
                                       rem -= len(chunk)
-                              else:
+                              elif size_bytes > 0:
                                   out_f.seek(size_bytes - 1, 1)
                                   out_f.write(b'\x00')
 
           if __name__ == '__main__':
-              unpack_super(sys.argv[1], sys.argv[2])
+              if len(sys.argv) >= 3 and sys.argv[1] == '--probe':
+                  with open(sys.argv[2], 'rb') as f:
+                      res = find_lp_layout(f)
+                  if res is None:
+                      print('NONE')
+                  else:
+                      print(f'{res[0]} {res[1]}')
+              else:
+                  unpack_super(sys.argv[1], sys.argv[2])
           EOF
           python3 -c "import textwrap, pathlib; p = pathlib.Path('/tmp/fast_lpunpack.py'); p.write_text(textwrap.dedent(p.read_text()))"
 
@@ -300,48 +376,115 @@ jobs:
             local img_file="$1"
             local out_dir="$2"
 
-            local magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
-            if [[ "$magic_hex" == "28b52ffd" ]]; then
-              mv "$img_file" "${img_file}.zst"
-              zstd -d --rm "${img_file}.zst" -o "$img_file"
-            elif [[ "$magic_hex" == "04224d18" ]]; then
-              mv "$img_file" "${img_file}.lz4"
-              lz4 -d --rm "${img_file}.lz4" "$img_file"
-            elif [[ "$magic_hex" == "1f8b"* ]]; then
-              mv "$img_file" "${img_file}.gz"
-              gzip -d "$img_file.gz"
+            local pass=0
+            while [ "$pass" -lt 5 ]; do
+              pass=$((pass + 1))
+              local magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
+              local tar_magic=$(dd if="$img_file" bs=1 skip=257 count=5 2>/dev/null | tr -d '\0')
+              local file_desc=$(file -b "$img_file" 2>/dev/null || true)
+              echo "[INFO] [super pass $pass] size=$(du -h "$img_file" | cut -f1) magic=$magic_hex type=$file_desc"
+
+              if [[ "$magic_hex" == "28b52ffd" ]] || [[ "$magic_hex" =~ ^5[0-9a-f]2a4d18$ ]] || echo "$file_desc" | grep -qi "Zstandard"; then
+                echo "[INFO] Decompressing Zstandard super image..."
+                mv -f "$img_file" "${img_file}.zst"
+                zstd -d -f --long=31 --rm "${img_file}.zst" -o "$img_file"
+              elif [[ "$magic_hex" == "04224d18" || "$magic_hex" == "02214c18" ]] || echo "$file_desc" | grep -qi "LZ4 compressed"; then
+                echo "[INFO] Decompressing LZ4 super image..."
+                mv -f "$img_file" "${img_file}.lz4"
+                lz4 -d -f --rm "${img_file}.lz4" "$img_file"
+              elif [[ "$magic_hex" == "1f8b"* ]] || echo "$file_desc" | grep -qi "gzip compressed"; then
+                echo "[INFO] Decompressing Gzip super image..."
+                mv -f "$img_file" "${img_file}.gz"
+                gzip -d -f "${img_file}.gz"
+              elif [[ "$magic_hex" == "fd377a58" ]] || echo "$file_desc" | grep -qi "XZ compressed"; then
+                echo "[INFO] Decompressing XZ super image..."
+                mv -f "$img_file" "${img_file}.xz"
+                xz -d -f "${img_file}.xz"
+              elif [[ "$magic_hex" == "425a68"* ]] || echo "$file_desc" | grep -qi "bzip2 compressed"; then
+                echo "[INFO] Decompressing Bzip2 super image..."
+                mv -f "$img_file" "${img_file}.bz2"
+                bzip2 -d -f "${img_file}.bz2"
+              elif [[ "$tar_magic" == "ustar" ]] || echo "$file_desc" | grep -qi "tar archive"; then
+                echo "[INFO] Unpacking TAR container around super image..."
+                local tar_tmp="${img_file}.tar_dir"
+                rm -rf "$tar_tmp" && mkdir -p "$tar_tmp"
+                tar -xf "$img_file" -C "$tar_tmp"
+                rm -f "$img_file"
+                local inner_super=$(find "$tar_tmp" -type f -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+                if [ -z "$inner_super" ] || [ ! -f "$inner_super" ]; then
+                  echo "[ERROR] TAR không chứa file nào bên trong!"
+                  return 1
+                fi
+                mv -f "$inner_super" "$img_file"
+                rm -rf "$tar_tmp"
+              elif [[ "$magic_hex" == "504b0304" || "$magic_hex" == "377abcaf" ]]; then
+                echo "[INFO] Unpacking nested ZIP/7z container around super image..."
+                local arc_tmp="${img_file}.arc_dir"
+                rm -rf "$arc_tmp" && mkdir -p "$arc_tmp"
+                7z x -y "$img_file" -o"$arc_tmp" >/dev/null
+                rm -f "$img_file"
+                local inner_super=$(find "$arc_tmp" -type f -printf "%s %p\n" 2>/dev/null | sort -nr | head -n 1 | cut -d" " -f2-)
+                if [ -z "$inner_super" ] || [ ! -f "$inner_super" ]; then
+                  echo "[ERROR] Archive không chứa file nào bên trong!"
+                  return 1
+                fi
+                mv -f "$inner_super" "$img_file"
+                rm -rf "$arc_tmp"
+              elif [[ "$magic_hex" == "3aff26ed" ]] || echo "$file_desc" | grep -qi "Android sparse image"; then
+                echo "[INFO] Converting sparse super.img to raw..."
+                /usr/bin/simg2img "$img_file" "${img_file}.raw"
+                rm -f "$img_file"
+                mv -f "${img_file}.raw" "$img_file"
+              else
+                break
+              fi
+            done
+
+            local probe_out
+            probe_out=$(python3 /tmp/fast_lpunpack.py --probe "$img_file" 2>/dev/null || echo "NONE")
+            if [[ "$probe_out" == "NONE" ]]; then
+              local erofs_magic=$(dd if="$img_file" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 | tr -d " \n")
+              local ext4_magic=$(dd if="$img_file" bs=1 skip=1080 count=2 2>/dev/null | od -An -tx1 | tr -d " \n")
+              local f2fs_magic=$(dd if="$img_file" bs=1 skip=1024 count=4 2>/dev/null | od -An -tx1 | tr -d " \n")
+              if [[ "$erofs_magic" == "e2e1f5e0" || "$ext4_magic" == "53ef" || "$f2fs_magic" == "1020f5f2" ]] || file "$img_file" | grep -qiE "ext[234]|EROFS|F2FS"; then
+                echo "[INFO] Không phải LP super mà là ảnh phân vùng trực tiếp -> chuyển thành system.img"
+                mv -f "$img_file" "$out_dir/system.img"
+                return 0
+              fi
+              echo "[ERROR] Không tìm thấy cấu trúc Android LP super hợp lệ trong $img_file!"
+              log_vendor_fail "super_invalid_format" "$img_file"
+              echo -n "[HEX_0x1000_32B] "
+              dd if="$img_file" bs=1 skip=4096 count=32 2>/dev/null | od -An -tx1 | tr -s ' ' | tee -a "$VENDOR_FAIL_LOG" || true
+              echo -n "[HEX_0x2000_32B] "
+              dd if="$img_file" bs=1 skip=8192 count=32 2>/dev/null | od -An -tx1 | tr -s ' ' | tee -a "$VENDOR_FAIL_LOG" || true
+              return 1
             fi
 
-            magic_hex=$(head -c 4 "$img_file" | od -An -tx1 | tr -d " \n")
-            if [[ "$magic_hex" == "3aff26ed" ]] || file "$img_file" | grep -q "Android sparse image"; then
-              echo "[INFO] Converting sparse super.img to raw..."
-              /usr/bin/simg2img "$img_file" "${img_file}.raw"
-              rm -f "$img_file"
-              mv -f "${img_file}.raw" "$img_file"
-            fi
+            local super_base g_off
+            read -r super_base g_off <<< "$probe_out"
+            echo "[INFO] Phát hiện LP super hợp lệ: super_base=$super_base, geometry_offset=$g_off"
 
-            local lp_offset=$(python3 -c 'import sys; data=open(sys.argv[1],"rb").read(16777216); offsets=[data.find(s) for s in (b"gDla",b"alDg") if data.find(s)!=-1]; print(min(offsets) if offsets else -1)' "$img_file")
-            if [ "$lp_offset" -gt 4096 ]; then
-              local skip_bytes=$((lp_offset - 4096))
-              dd if="$img_file" of="${img_file}.fixed" bs=4096 skip=$((skip_bytes / 4096)) status=none
-              rm -f "$img_file"
-              mv -f "${img_file}.fixed" "$img_file"
-            elif [ "$lp_offset" -eq -1 ]; then
-              mv -f "$img_file" "$out_dir/system.img"
-              return 0
-            fi
-
-            if [ -x "$work_dir/bin/Linux/x86_64/lpunpack" ] && "$work_dir/bin/Linux/x86_64/lpunpack" "$img_file" "$out_dir" 2>/dev/null; then
+            if [ "$super_base" -eq 0 ] && [ "$g_off" -eq 4096 ] && [ -x "$work_dir/bin/Linux/x86_64/lpunpack" ] && "$work_dir/bin/Linux/x86_64/lpunpack" "$img_file" "$out_dir" 2>/dev/null; then
               echo "[INFO] Unpacked with native lpunpack."
             else
-              echo "[INFO] Native lpunpack rejected checksum, unpacking with fast_lpunpack.py..."
+              echo "[INFO] Unpacking with fast_lpunpack.py..."
               python3 /tmp/fast_lpunpack.py "$img_file" "$out_dir"
             fi
 
             rm -f "$img_file"
             for i in "$out_dir"/*_a.img; do
               if [ -f "$i" ]; then
-                mv "$i" "${i%_a.img}.img"
+                mv -f "$i" "${i%_a.img}.img"
+              fi
+            done
+            for i in "$out_dir"/*_b.img; do
+              if [ -f "$i" ]; then
+                local base_name="${i%_b.img}.img"
+                if [ ! -f "$base_name" ]; then
+                  mv -f "$i" "$base_name"
+                else
+                  rm -f "$i"
+                fi
               fi
             done
             return 0
