@@ -1,0 +1,115 @@
+name: Sync PenguinOS to XiaomiOS
+
+on:
+  schedule:
+    - cron: "0 0 * * 6" # Chạy mỗi tuần 1 lần: 00:00 UTC Thứ Hai (07:00 sáng giờ VN)
+  workflow_dispatch:
+    inputs:
+      src1_repo:
+        description: "Nguồn 1 (owner/repo hoặc URL GitHub)"
+        required: true
+        default: "nguyencuongtn/PenguinOS"
+      src1_branch:
+        description: "Nhánh nguồn 1"
+        required: true
+        default: "cuong"
+      dst1_branch:
+        description: "Nhánh đích 1 (tự điền)"
+        required: true
+        default: "cuong"
+      src2_repo:
+        description: "Nguồn 2 (owner/repo hoặc URL GitHub)"
+        required: true
+        default: "lth1503ahihi/PenguinOS"
+      src2_branch:
+        description: "Nhánh nguồn 2"
+        required: true
+        default: "hyperos4-test"
+      dst2_branch:
+        description: "Nhánh đích 2 (tự điền)"
+        required: true
+        default: "hyperos4-test"
+      extra_repo:
+        description: "Nguồn bổ sung tùy chọn (owner/repo hoặc URL, để trống nếu không dùng)"
+        required: false
+        default: ""
+      extra_branch:
+        description: "Nhánh nguồn bổ sung"
+        required: false
+        default: ""
+      extra_target_branch:
+        description: "Nhánh đích bổ sung (tự điền)"
+        required: false
+        default: ""
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Sync sources
+        env:
+          SRC1_REPO: ${{ inputs.src1_repo || 'nguyencuongtn/PenguinOS' }}
+          SRC1_BRANCH: ${{ inputs.src1_branch || 'cuong' }}
+          DST1_BRANCH: ${{ inputs.dst1_branch || 'cuong' }}
+          SRC2_REPO: ${{ inputs.src2_repo || 'lth1503ahihi/PenguinOS' }}
+          SRC2_BRANCH: ${{ inputs.src2_branch || 'hyperos4-test' }}
+          DST2_BRANCH: ${{ inputs.dst2_branch || 'hyperos4-test' }}
+          EXTRA_REPO: ${{ inputs.extra_repo }}
+          EXTRA_BRANCH: ${{ inputs.extra_branch }}
+          EXTRA_TARGET_BRANCH: ${{ inputs.extra_target_branch }}
+        run: |
+          set -euo pipefail
+
+          normalize_repo() {
+            local raw="$1"
+            raw="${raw#https://github.com/}"
+            raw="${raw#http://github.com/}"
+            raw="${raw%.git}"
+            raw="${raw%/}"
+            raw="${raw%%/tree/*}"
+            echo "$raw"
+          }
+
+          sync_one() {
+            local label="$1"
+            local raw_repo="$2"
+            local src_branch="$3"
+            local dst_branch="$4"
+
+            if [ -z "$raw_repo" ]; then
+              echo "Skip $label (empty repo)"
+              return 0
+            fi
+
+            local repo_path
+            repo_path="$(normalize_repo "$raw_repo")"
+            local remote_name="src_${label}"
+
+            git remote remove "$remote_name" 2>/dev/null || true
+            git remote add "$remote_name" "https://x-access-token:${GH_PAT}@github.com/${repo_path}.git"
+
+            echo "Syncing ${repo_path}:${src_branch} -> origin:${dst_branch}"
+            git fetch "$remote_name" "$src_branch" --depth=1
+            git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" \
+              "FETCH_HEAD:refs/heads/${dst_branch}" --force
+          }
+
+          sync_one "1" "$SRC1_REPO" "$SRC1_BRANCH" "$DST1_BRANCH"
+          sync_one "2" "$SRC2_REPO" "$SRC2_BRANCH" "$DST2_BRANCH"
+
+          if [ -n "$EXTRA_REPO" ] && [ -n "$EXTRA_BRANCH" ] && [ -n "$EXTRA_TARGET_BRANCH" ]; then
+            sync_one "extra" "$EXTRA_REPO" "$EXTRA_BRANCH" "$DST_EXTRA_BRANCH"
+          fi
+          
