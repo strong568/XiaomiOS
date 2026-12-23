@@ -1,3 +1,63 @@
+name: Sync PenguinOS to XiaomiOS
+
+on:
+  schedule:
+    - cron: "0 0 * * 1" # Chạy mỗi tuần 1 lần: 00:00 UTC Thứ Hai (07:00 sáng giờ VN)
+  workflow_dispatch:
+    inputs:
+      src1_repo:
+        description: "Nguồn 1 (owner/repo hoặc URL GitHub)"
+        required: true
+        default: "nguyencuongtn/PenguinOS"
+      src1_branch:
+        description: "Nhánh nguồn 1"
+        required: true
+        default: "cuong"
+      dst1_branch:
+        description: "Nhánh đích 1 (tự điền)"
+        required: true
+        default: "cuong"
+      src2_repo:
+        description: "Nguồn 2 (owner/repo hoặc URL GitHub)"
+        required: true
+        default: "lth1503ahihi/PenguinOS"
+      src2_branch:
+        description: "Nhánh nguồn 2"
+        required: true
+        default: "hyperos4-test"
+      dst2_branch:
+        description: "Nhánh đích 2 (tự điền)"
+        required: true
+        default: "hyperos4-test"
+      extra_repo:
+        description: "Nguồn bổ sung tùy chọn (owner/repo hoặc URL, để trống nếu không dùng)"
+        required: false
+        default: ""
+      extra_branch:
+        description: "Nhánh nguồn bổ sung"
+        required: false
+        default: ""
+      extra_target_branch:
+        description: "Nhánh đích bổ sung (tự điền)"
+        required: false
+        default: ""
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+    steps:
+      - name: Checkout target repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
       - name: Sync sources
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
