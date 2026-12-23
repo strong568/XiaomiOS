@@ -1,65 +1,6 @@
-name: Sync PenguinOS to XiaomiOS
-
-on:
-  schedule:
-    - cron: "0 0 * * 6" # Chạy mỗi tuần 1 lần: 00:00 UTC Thứ Hai (07:00 sáng giờ VN)
-  workflow_dispatch:
-    inputs:
-      src1_repo:
-        description: "Nguồn 1 (owner/repo hoặc URL GitHub)"
-        required: true
-        default: "nguyencuongtn/PenguinOS"
-      src1_branch:
-        description: "Nhánh nguồn 1"
-        required: true
-        default: "cuong"
-      dst1_branch:
-        description: "Nhánh đích 1 (tự điền)"
-        required: true
-        default: "cuong"
-      src2_repo:
-        description: "Nguồn 2 (owner/repo hoặc URL GitHub)"
-        required: true
-        default: "lth1503ahihi/PenguinOS"
-      src2_branch:
-        description: "Nhánh nguồn 2"
-        required: true
-        default: "hyperos4-test"
-      dst2_branch:
-        description: "Nhánh đích 2 (tự điền)"
-        required: true
-        default: "hyperos4-test"
-      extra_repo:
-        description: "Nguồn bổ sung tùy chọn (owner/repo hoặc URL, để trống nếu không dùng)"
-        required: false
-        default: ""
-      extra_branch:
-        description: "Nhánh nguồn bổ sung"
-        required: false
-        default: ""
-      extra_target_branch:
-        description: "Nhánh đích bổ sung (tự điền)"
-        required: false
-        default: ""
-
-jobs:
-  sync:
-    runs-on: ubuntu-latest
-    env:
-      GH_PAT: ${{ secrets.GH_PAT }}
-    steps:
-      - name: Checkout target repo
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Configure Git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
       - name: Sync sources
         env:
+          GH_PAT: ${{ secrets.GH_PAT }}
           SRC1_REPO: ${{ inputs.src1_repo || 'nguyencuongtn/PenguinOS' }}
           SRC1_BRANCH: ${{ inputs.src1_branch || 'cuong' }}
           DST1_BRANCH: ${{ inputs.dst1_branch || 'cuong' }}
@@ -71,6 +12,16 @@ jobs:
           EXTRA_TARGET_BRANCH: ${{ inputs.extra_target_branch }}
         run: |
           set -euo pipefail
+
+          if [ -z "${GH_PAT:-}" ]; then
+            echo "ERROR: GH_PAT secret is empty or missing!"
+            exit 1
+          fi
+
+          # Xóa header auth cũ mà actions/checkout có thể đã ghi vào git config
+          git config --unset-all http.https://github.com/.extraheader 2>/dev/null || true
+
+          AUTH_B64=$(printf "x-access-token:%s" "$GH_PAT" | base64 | tr -d '\n')
 
           normalize_repo() {
             local raw="$1"
@@ -98,11 +49,14 @@ jobs:
             local remote_name="src_${label}"
 
             git remote remove "$remote_name" 2>/dev/null || true
-            git remote add "$remote_name" "https://x-access-token:${GH_PAT}@github.com/${repo_path}.git"
+            git remote add "$remote_name" "https://github.com/${repo_path}.git"
 
             echo "Syncing ${repo_path}:${src_branch} -> origin:${dst_branch}"
-            git fetch "$remote_name" "$src_branch" --depth=1
-            git push "https://x-access-token:${GH_PAT}@github.com/${GITHUB_REPOSITORY}.git" \
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              fetch "$remote_name" "$src_branch" --depth=1
+
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+              push "https://github.com/${GITHUB_REPOSITORY}.git" \
               "FETCH_HEAD:refs/heads/${dst_branch}" --force
           }
 
@@ -110,6 +64,6 @@ jobs:
           sync_one "2" "$SRC2_REPO" "$SRC2_BRANCH" "$DST2_BRANCH"
 
           if [ -n "$EXTRA_REPO" ] && [ -n "$EXTRA_BRANCH" ] && [ -n "$EXTRA_TARGET_BRANCH" ]; then
-            sync_one "extra" "$EXTRA_REPO" "$EXTRA_BRANCH" "$DST_EXTRA_BRANCH"
+            sync_one "extra" "$EXTRA_REPO" "$EXTRA_BRANCH" "$EXTRA_TARGET_BRANCH"
           fi
           
