@@ -537,7 +537,29 @@ jobs:
                     local uuid_val=$(echo "$head_chunk" | grep -oE 'name="uuid" value="[^"]+"' | head -n 1 | cut -d'"' -f4)
                     local dl_url="$base_gd"
                     [ -n "$uuid_val" ] && dl_url="${dl_url}&uuid=${uuid_val}"
-                    aria2c -x 16 -s 16 -k 1M --load-cookies=/tmp/gd_cookies.txt -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" --content-disposition "$dl_url" -d "$work_dir" || python3 -m gdown "$url" -O "$work_dir/"
+
+                    local gd_tmp_dir="$work_dir/_gd_dl"
+                    rm -rf "$gd_tmp_dir" && mkdir -p "$gd_tmp_dir"
+
+                    if aria2c -x 16 -s 16 -k 1M --load-cookies=/tmp/gd_cookies.txt \
+                      -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
+                      --content-disposition "$dl_url" -d "$gd_tmp_dir"; then
+                      local dl_file=$(find "$gd_tmp_dir" -maxdepth 1 -type f | head -n 1)
+                      if [ -n "$dl_file" ] && ! head -c 512 "$dl_file" | grep -qiE "<!DOCTYPE html|<html"; then
+                        mv -f "$dl_file" "$work_dir/"
+                        baserom="$work_dir/$(basename "$dl_file")"
+                        gd_ok=true
+                      else
+                        echo "[WARN] aria2c nhận về trang HTML từ Google Drive:"
+                        [ -n "$dl_file" ] && grep -oiE "<title>[^<]+</title>|Too many users[^<]+|Access denied[^<]+|Sign in[^<]+" "$dl_file" | head -n 3 || true
+                      fi
+                    fi
+                    rm -rf "$gd_tmp_dir"
+
+                    if [ "$gd_ok" = false ]; then
+                      echo "[INFO] Chuyển sang dự phòng gdown..."
+                      python3 -m gdown "https://drive.google.com/uc?id=${file_id}" -O "$work_dir/" || true
+                    fi
                   else
                     python3 -m gdown "$url" -O "$work_dir/"
                   fi
