@@ -831,13 +831,72 @@ jobs:
           mkdir -p "$tmp_dir"
           has_added=false
 
+          normalize_rel_path() {
+            local clean_rel="$1"
+            for p in system system_ext product vendor odm mi_ext; do
+              if [[ "$clean_rel" == "$p/$p/"* ]]; then
+                clean_rel="${clean_rel#$p/}"
+              fi
+            done
+            for p in system_ext product vendor odm; do
+              if [[ "$clean_rel" == "system/$p/"* ]]; then
+                clean_rel="${clean_rel#system/}"
+              fi
+            done
+            echo "$clean_rel"
+          }
+
+          get_apk_package() {
+            local apk_file="$1"
+            local pkg_name=""
+            if command -v aapt2 >/dev/null 2>&1; then
+              pkg_name=$(aapt2 dump packagename "$apk_file" 2>/dev/null | head -n 1 | tr -d '\r')
+            fi
+            if [ -z "$pkg_name" ] && command -v aapt >/dev/null 2>&1; then
+              pkg_name=$(aapt dump badging "$apk_file" 2>/dev/null | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1 | tr -d '\r')
+            fi
+            if [ -z "$pkg_name" ] && command -v aapt >/dev/null 2>&1; then
+              pkg_name=$(aapt dump xmltree "$apk_file" AndroidManifest.xml 2>/dev/null | awk '
+                /^ *E: manifest / { in_manifest=1; next }
+                in_manifest && /^ *A: package[=(]/ {
+                  if (match($0, /"[^"]*"/)) {
+                    print substr($0, RSTART+1, RLENGTH-2)
+                    exit
+                  }
+                }
+                in_manifest && /^ *E: / { exit }
+              ' | tr -d '\r')
+            fi
+            echo "$pkg_name"
+          }
+
+          copy_apk_from_abs() {
+            local apk_file="$1"
+            local label="$2"
+            local rel_from_base="${apk_file#$base_img_dir/}"
+            local clean_rel
+            clean_rel=$(normalize_rel_path "$rel_from_base")
+            mkdir -p "$tmp_dir/$(dirname "$clean_rel")"
+            cp -rf "$apk_file" "$tmp_dir/$clean_rel"
+            echo "[FOUND] $label -> $clean_rel"
+            has_added=true
+          }
+
           copy_item() {
             local rel_path="$1"
+            local quiet="${2:-false}"
             local part_prefix="${rel_path%%/*}"
             local src_item="$base_img_dir/$rel_path"
 
             if [ ! -e "$src_item" ] && [ -e "$base_img_dir/$part_prefix/$rel_path" ]; then
               src_item="$base_img_dir/$part_prefix/$rel_path"
+            fi
+            if [ ! -e "$src_item" ] && [ "$part_prefix" != "system" ]; then
+              if [ -e "$base_img_dir/system/$rel_path" ]; then
+                src_item="$base_img_dir/system/$rel_path"
+              elif [ -e "$base_img_dir/system/system/$rel_path" ]; then
+                src_item="$base_img_dir/system/system/$rel_path"
+              fi
             fi
 
             if [ -e "$src_item" ]; then
@@ -847,39 +906,31 @@ jobs:
               has_added=true
               return 0
             else
-              echo "[WARNING] Không tìm thấy đường dẫn: $rel_path"
+              [ "$quiet" != "true" ] && echo "[WARNING] Không tìm thấy đường dẫn: $rel_path"
               return 1
             fi
           }
 
           scan_and_copy_package() {
-            local target_pkg="$1"
+            local targets=("$@")
             local found_any=false
 
             while IFS= read -r -d '' apk_file; do
-              local pkg_name=""
-              if command -v aapt >/dev/null 2>&1; then
-                pkg_name=$(aapt dump badging "$apk_file" 2>/dev/null | sed -n "s/.*package: name='\([^']*\)'.*/\1/p" | head -n 1)
-              fi
+              local pkg_name
+              pkg_name=$(get_apk_package "$apk_file")
+              [ -z "$pkg_name" ] && continue
 
-              if [ "$pkg_name" == "$target_pkg" ]; then
-                local rel_from_base="${apk_file#$base_img_dir/}"
-                local clean_rel="$rel_from_base"
-                for p in system system_ext product vendor; do
-                  if [[ "$clean_rel" == "$p/$p/"* ]]; then
-                    clean_rel="${clean_rel#$p/}"
-                  fi
-                done
-                mkdir -p "$tmp_dir/$(dirname "$clean_rel")"
-                cp -rf "$apk_file" "$tmp_dir/$clean_rel"
-                echo "[FOUND] Quét thấy $target_pkg -> $clean_rel"
-                has_added=true
-                found_any=true
-              fi
-            done < <(find "$base_img_dir" -type f -name "*.apk" -print0 2>/dev/null)
+              for target_pkg in "${targets[@]}"; do
+                if [ "$pkg_name" == "$target_pkg" ]; then
+                  copy_apk_from_abs "$apk_file" "Quét thấy $target_pkg"
+                  found_any=true
+                  break
+                fi
+              done
+            done < <(find "$base_img_dir" -type f -iname "*.apk" -print0 2>/dev/null)
 
             if [ "$found_any" == "false" ]; then
-              echo "[WARNING] Không quét thấy package: $target_pkg"
+              echo "[WARNING] Không quét thấy package: ${targets[*]}"
               return 1
             fi
             return 0
@@ -894,7 +945,50 @@ jobs:
           fi
 
           [ "$INC_SYSTEMUI" == "true" ] && copy_item "system_ext/priv-app/MiuiSystemUI/MiuiSystemUI.apk" || true
-          [ "$INC_SYSTEMUI_PLUGIN" == "true" ] && copy_item "product/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" || true
+
+          if [ "$INC_SYSTEMUI_PLUGIN" == "true" ]; then
+            found_plugin=false
+            for plugin_rel in \
+              "product/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "product/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              "product/app/MiuiSystemUIPluginGlobal/MiuiSystemUIPluginGlobal.apk" \
+              "product/app/MIUISystemUIPluginGlobal/MIUISystemUIPluginGlobal.apk" \
+              "product/app/SystemUIPlugin/SystemUIPlugin.apk" \
+              "product/priv-app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "product/priv-app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              "product/priv-app/MiuiSystemUIPluginGlobal/MiuiSystemUIPluginGlobal.apk" \
+              "product/priv-app/MIUISystemUIPluginGlobal/MIUISystemUIPluginGlobal.apk" \
+              "system_ext/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "system_ext/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              "system_ext/priv-app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "system_ext/priv-app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              "system/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "system/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              "system/priv-app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              "system/priv-app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk"; do
+              if copy_item "$plugin_rel" true; then
+                found_plugin=true
+                break
+              fi
+            done
+
+            if [ "$found_plugin" == "false" ] && scan_and_copy_package "miui.systemui.plugin" "com.miui.systemui.plugin"; then
+              found_plugin=true
+            fi
+
+            if [ "$found_plugin" == "false" ]; then
+              while IFS= read -r -d '' apk_file; do
+                copy_apk_from_abs "$apk_file" "Fallback SystemUIPlugin"
+                found_plugin=true
+              done < <(find "$base_img_dir" -type f -iname "*systemui*plugin*.apk" ! -path "*/overlay/*" ! -iname "*overlay*.apk" -print0 2>/dev/null)
+            fi
+
+            if [ "$found_plugin" == "false" ]; then
+              echo "[WARNING] Không tìm thấy MiuiSystemUIPlugin.apk / MIUISystemUIPlugin.apk trong ROM"
+              echo "[INFO] Các APK liên quan SystemUI tìm thấy trong ROM:"
+              find "$base_img_dir" -type f -iname "*systemui*.apk" ! -path "*/overlay/*" 2>/dev/null | sed "s|^$base_img_dir/|  - |" | head -n 30 || true
+            fi
+          fi
 
           if [ "$INC_SECURITYCENTER" == "true" ]; then
             if ! scan_and_copy_package "com.miui.securitycenter"; then
