@@ -920,7 +920,39 @@ jobs:
           fi
 
           [ "$INC_SYSTEMUI" == "true" ] && copy_item "system_ext/priv-app/MiuiSystemUI/MiuiSystemUI.apk" || true
-          [ "$INC_SYSTEMUI_PLUGIN" == "true" ] && copy_item "product/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" || true
+
+          if [ "$INC_SYSTEMUI_PLUGIN" == "true" ]; then
+            if ! copy_item "product/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              && ! copy_item "product/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              && ! copy_item "product/priv-app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              && ! copy_item "product/priv-app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              && ! copy_item "system_ext/priv-app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              && ! copy_item "system_ext/priv-app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              && ! copy_item "system_ext/app/MiuiSystemUIPlugin/MiuiSystemUIPlugin.apk" \
+              && ! copy_item "system_ext/app/MIUISystemUIPlugin/MIUISystemUIPlugin.apk" \
+              && ! scan_and_copy_package "miui.systemui.plugin" \
+              && ! scan_and_copy_package "com.miui.systemui.plugin"; then
+              found_plugin=false
+              while IFS= read -r -d '' apk_file; do
+                rel_from_base="${apk_file#$base_img_dir/}"
+                clean_rel="$rel_from_base"
+                for p in system system_ext product vendor; do
+                  if [[ "$clean_rel" == "$p/$p/"* ]]; then
+                    clean_rel="${clean_rel#$p/}"
+                  fi
+                done
+                mkdir -p "$tmp_dir/$(dirname "$clean_rel")"
+                cp -rf "$apk_file" "$tmp_dir/$clean_rel"
+                echo "[FOUND] Fallback SystemUIPlugin -> $clean_rel"
+                has_added=true
+                found_plugin=true
+              done < <(find "$base_img_dir" -type f -iname "*systemui*plugin*.apk" -print0 2>/dev/null)
+
+              if [ "$found_plugin" == "false" ]; then
+                echo "[WARNING] Không tìm thấy MiuiSystemUIPlugin.apk / MIUISystemUIPlugin.apk trong ROM"
+              fi
+            fi
+          fi
 
           if [ "$INC_SECURITYCENTER" == "true" ]; then
             if ! scan_and_copy_package "com.miui.securitycenter"; then
