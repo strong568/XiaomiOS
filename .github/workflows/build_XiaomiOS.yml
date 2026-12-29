@@ -57,13 +57,18 @@ on:
         type: choice
         options: [none, nothing_freestyle, hyperos4-ht]
         default: none
-      
+            
 jobs:
   Initialize:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
-      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+      PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
+      GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+      IA_ACCESS_KEY: ${{ secrets.IA_ACCESS_KEY }}
+      IA_SECRET_KEY: ${{ secrets.IA_SECRET_KEY }}
       FP_ENABLE: ${{ inputs.fp_enable }}
       FP_REGION: ${{ inputs.fp_region }}
       FP_SIGNATURE_BYPASS: ${{ inputs.fp_signature_bypass }}
@@ -96,12 +101,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@main
 
-      - name: Start Notify
-        continue-on-error: true
-        run: |
-          pip install requests
-          python notify.py start "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" || true
-
       - name: Set up Time
         run: |
           echo "Setting Vienam timezone"
@@ -121,35 +120,85 @@ jobs:
         run: |
           sudo chmod 777 -R *
 
+      # ================= 1. BUILD VÀ MOD ROM =================
+      # (Lưu ý: Bạn chèn lệnh trích xuất stock vào trong build.sh ngay sau đoạn bung payload/super)
       - name: Build ROM...
         env:
           INPUT_URL: ${{ inputs.input_url }}
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: "Strong568/Mirror-Cloud"
+          HF_REPO_TYPE: "model" # đổi thành "dataset" nếu repo này bạn tạo dưới dạng Dataset
         run: |
           sudo -E bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
 
+      # ================= 2. TRÍCH XUẤT MODDED FRAMEWORK =================
+      - name: Extract Modded Framework Files...
+        run: |
+          sudo -E bash frameworkExtract.sh mod "${{ inputs.input_url }}"
+
+      # ================= 3. GOM FILE VÀ UPLOAD ARTIFACTS & RELEASE =================
+      - name: Prepare Framework Files
+        run: |
+          mkdir -p framework_out
+          # Thu thập tất cả các file zip Framework Stock và Mod được tạo ra
+          find . -maxdepth 2 -type f -name "Framework_*.zip" -exec cp -f {} framework_out/ \;
+          echo "=== Danh sách file zip Framework ==="
+          ls -lh framework_out/
+
+      - name: Upload Framework Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Framework-Files-${{ github.run_id }}
+          path: framework_out/Framework_*.zip
+          retention-days: 7
+
+      - name: Release Framework to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        if: success()
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: framework-${{ github.run_id }}
+          name: "Framework Dump: ${{ github.run_id }}"
+          body: |
+            ### Trích xuất Framework tự động
+            - **Run ID**: `${{ github.run_id }}`
+            - Bao gồm cả 2 file: Stock Framework và Modded Framework.
+          files: |
+            framework_out/Framework_STOCK_*.zip
+            framework_out/Framework_MOD_*.zip
+          draft: false
+          prerelease: false
+      # ===================================================================
+
       - name: Pack ROM...
         run: |
-          python notify.py pack "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" || true
           sudo bash packROM.sh
-
-      - name: Setup Rclone...
-        run: |
-          cat << 'EOF' > rclone.conf
-          ${{ secrets.RCLONE_DRIVE_CONFIG }}
-          EOF
           
-      - name: Upload ROM...
+      - name: Upload ROM and Show Links...
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+          RCLONE_CONFIG_DATA: ${{ secrets.RCLONE_CONFIG }}
+        
         run: |
-          python notify.py upload "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" || true
+          # Hiện URL đầu vào ngay trên Annotations
+          echo "::notice title=Base ROM Input URL::$INPUT_URL"
+
+          # Chạy script upload
           sudo -E bash uploadROM.sh
-      
-      - name: Success Notification
-        if: success()
-        run: |
-          python notify.py success "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" || true
-
-      - name: Failure Notification
-        if: failure()
-        run: |
-          python notify.py fail "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}" || true
           
+          # Đọc toàn bộ các link kết quả do uploadROM.sh ghi ra
+          if [ -f "bin/ddevice/output_url.txt" ]; then
+            while IFS= read -r line; do
+              [ -z "$line" ] && continue
+              title_name=$(echo "$line" | cut -d':' -f1 | xargs)
+              link_url=$(echo "$line" | cut -d' ' -f2- | xargs)
+              echo "::notice title=${title_name} Download Link::${link_url}"
+            done < bin/ddevice/output_url.txt
+
+            echo "============================================="
+            echo "URL ĐẦU VÀO: $INPUT_URL"
+            cat bin/ddevice/output_url.txt
+            echo "============================================="
+          fi
