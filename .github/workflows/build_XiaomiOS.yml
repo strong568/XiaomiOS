@@ -80,6 +80,25 @@ jobs:
       FP_HYPEROS4_SYSUI: ${{ inputs.fp_hyperos4_sysui }}
       FP_PLUGIN_MODE: ${{ inputs.fp_plugin_mode }}
     steps:
+      - name: Build config summary
+        run: |
+          {
+            echo "## XiaomiOS ROM Build 2026 - Cấu hình đầu vào"
+            echo "| Mục | Giá trị |"
+            echo "|---|---|"
+            echo "| input_url | ${{ inputs.input_url }} |"
+            echo "| fp_enable | ${{ inputs.fp_enable }} |"
+            echo "| fp_region | ${{ inputs.fp_region }} |"
+            echo "| fp_signature_bypass | ${{ inputs.fp_signature_bypass }} |"
+            echo "| fp_language | ${{ inputs.fp_language }} |"
+            echo "| fp_tool | ${{ inputs.fp_tool }} |"
+            echo "| fp_cn_notif | ${{ inputs.fp_cn_notif }} |"
+            echo "| fp_theme_fix | ${{ inputs.fp_theme_fix }} |"
+            echo "| fp_power_menu | ${{ inputs.fp_power_menu }} |"
+            echo "| fp_hyperos4_sysui | ${{ inputs.fp_hyperos4_sysui }} |"
+            echo "| fp_plugin_mode | ${{ inputs.fp_plugin_mode }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Maximize build space
         uses: easimon/maximize-build-space@master
         with:
