@@ -278,6 +278,12 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 
 # FrameworkPatcher (options via env FP_*; workflow inputs map to these)
 if [ "${FP_ENABLE:-false}" = "true" ]; then
+  # Chỉ dùng 1 trong 3: Kaorios / Nishtools / NFR
+  FP_TOOL_COUNT=0
+  [ -n "${FP_KAORIOS:-}" ] && [ "${FP_KAORIOS}" != "none" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
+  [ "${FP_NISHTOOLS:-false}" = "true" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
+  [ "${FP_NFR:-false}" = "true" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
+  if [ "$FP_TOOL_COUNT" -gt 1 ]; then echo "[ERROR] Chỉ dùng 1 trong 3: Kaorios / Nishtools / NFR"; exit 1; fi
   FP_ARGS=(--android "${FP_ANDROID:-auto}" --device "${FP_DEVICE:-$CURRENT_CODENAME}" --version "${FP_VERSION:-unknown}" --rom-region "${FP_REGION:-global}" --work-dir "$work_dir/build/baserom/images")
   [ "${FP_SIGNATURE_BYPASS:-false}" = "true" ] && FP_ARGS+=(--disable-signature-verification)
   [ -n "${FP_KAORIOS:-}" ] && [ "${FP_KAORIOS}" != "none" ] && FP_ARGS+=(--kaorios "$FP_KAORIOS")
