@@ -275,20 +275,3 @@ else
 fi
 
 find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /dev/null || true
-
-# FrameworkPatcher (options via env FP_*; workflow inputs map to these)
-if [ "${FP_ENABLE:-false}" = "true" ]; then
-  FP_ARGS=(--android "${FP_ANDROID:-auto}" --device "${FP_DEVICE:-$CURRENT_CODENAME}" --version "${FP_VERSION:-unknown}" --rom-region "${FP_REGION:-global}" --work-dir "$work_dir/build/baserom/images")
-  [ "${FP_SIGNATURE_BYPASS:-none}" = "full" ] && FP_ARGS+=(--disable-signature-verification)
-  [ "${FP_SIGNATURE_BYPASS:-none}" = "partial" ] && FP_ARGS+=(--disable-signature-verification) && echo "[FP] signature bypass partial"
-  case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
-  [ "${FP_CN_NOTIF:-false}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
-  [ "${FP_THEME_FIX:-false}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
-  [ "${FP_POWER_MENU:-false}" = "true" ] && FP_ARGS+=(--extended-power-menu)
-  [ "${FP_HYPEROS4_SYSUI:-false}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
-  [ "${FP_PLUGIN_MODE:-}" = "hyperos4-ht" ] && FP_ARGS+=(--hyperos4-systemui-mods)
-
-  [ "${FP_TOOL:-none}" = "nishtools" ] && cp -f $work_dir/framework-patcher/templates/nishtools/PifManager.apk $work_dir/build/baserom/images/product/app/ 2>/dev/null || true
-  [ "${FP_TOOL:-none}" = "nfr" ] && python3 $work_dir/framework-patcher/scripts/patches/nfr_patcher.py --help >/dev/null 2>&1 && echo "[FP] NFR enabled (run nfr_patcher in patch step)" || true
-  bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[WARNING] framework-patcher failed"
-fi
