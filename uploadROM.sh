@@ -91,9 +91,11 @@ find "$target_out_dir" -exec touch {} + 2>/dev/null || true
 
 current_date=$(date +"%Y%m%d")
 rom_code="$base_rom_code"
+[ "$rom_code" = "Unknown" ] && rom_code=$(echo "$baserom" | grep -oE "OS[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+" | head -1)
+[ -z "$rom_code" ] && rom_code="$base_rom_code"
 
 # Tiền tố tên file dựa theo loại ROM
-if [[ "$baserom" == *"xiaomi.eu"* || "$is_base_rom_eu" == "true" || -f "$work_dir/bin/ddevice/is_eu.txt" ]]; then
+if [[ "$baserom" == *"xiaomi.eu"* ]]; then
     base_prefix="XiaomiOS_xiaomi.eu_${device_lower}_${rom_code}"
 else
     base_prefix="XiaomiOS_${device_lower}_${rom_code}"
