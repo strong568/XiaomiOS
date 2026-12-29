@@ -10,7 +10,7 @@ on:
       path:
         description: "Thư mục đích trên remote"
         required: false
-        default: "XiaomiOS-test"
+        default: "XiaomiOS"
 
 jobs:
   test:
