@@ -286,5 +286,8 @@ if [ "${FP_ENABLE:-false}" = "true" ]; then
   [ "${FP_POWER_MENU:-false}" = "true" ] && FP_ARGS+=(--extended-power-menu)
   [ "${FP_HYPEROS4_SYSUI:-false}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
   [ "${FP_PLUGIN_MODE:-}" = "hyperos4-ht" ] && FP_ARGS+=(--hyperos4-systemui-mods)
+
+  [ "${FP_NISHTOOLS:-false}" = "true" ] && cp -f $work_dir/framework-patcher/templates/nishtools/PifManager.apk $work_dir/build/baserom/images/product/app/ 2>/dev/null || true
+  [ "${FP_NFR:-false}" = "true" ] && python3 $work_dir/framework-patcher/scripts/patches/nfr_patcher.py --help >/dev/null 2>&1 && echo "[FP] NFR enabled (run nfr_patcher in patch step)" || true
   bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[WARNING] framework-patcher failed"
 fi
