@@ -30,6 +30,14 @@ on:
         type: choice
         options: [none, 1.0.9, 2.0.6.2, 2.0.6.4]
         default: none
+      fp_nishtools:
+        description: 'FrameworkPatcher: Nishtools (PifManager)'
+        type: boolean
+        default: false
+      fp_nfr:
+        description: 'FrameworkPatcher: NFR'
+        type: boolean
+        default: false
       fp_cn_notif:
         description: 'FrameworkPatcher: CN notification fix'
         type: boolean
@@ -62,6 +70,8 @@ jobs:
       FP_REGION: ${{ inputs.fp_region }}
       FP_SIGNATURE_BYPASS: ${{ inputs.fp_signature_bypass }}
       FP_KAORIOS: ${{ inputs.fp_kaorios }}
+      FP_NISHTOOLS: ${{ inputs.fp_nishtools }}
+      FP_NFR: ${{ inputs.fp_nfr }}
       FP_CN_NOTIF: ${{ inputs.fp_cn_notif }}
       FP_THEME_FIX: ${{ inputs.fp_theme_fix }}
       FP_POWER_MENU: ${{ inputs.fp_power_menu }}
