@@ -263,10 +263,6 @@ bash $work_dir/bin/modfile/Universal/insfile.sh
 bash $work_dir/bin/modfile/UpdateFile/insupdate.sh
 bash $work_dir/bin/package/patchpackage.sh
 
-# FrameworkPatcher innovations: HyperHT extras + GMS international permissions
-python3 $work_dir/framework-patcher/scripts/patches/hyperht_extras.py $work_dir/build/baserom/images || echo "[WARNING] hyperht_extras failed"
-python3 $work_dir/framework-patcher/scripts/patches/gms_intl_permissions.py $work_dir/build/baserom/images || echo "[WARNING] gms_intl_permissions failed"
-
 # ----> ĐIỀU KIỆN ÁP DỤNG ĐỊNH DANH VÀ BẢN QUYỀN <----
 CURRENT_CODENAME="$(cat $work_dir/bin/ddevice/device_f.txt 2>/dev/null)"
 
@@ -279,3 +275,16 @@ else
 fi
 
 find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /dev/null || true
+
+# FrameworkPatcher (options via env FP_*; workflow inputs map to these)
+if [ "${FP_ENABLE:-false}" = "true" ]; then
+  FP_ARGS=(--android "${FP_ANDROID:-auto}" --device "${FP_DEVICE:-$CURRENT_CODENAME}" --version "${FP_VERSION:-unknown}" --rom-region "${FP_REGION:-global}" --work-dir "$work_dir/build/baserom/images")
+  [ "${FP_SIGNATURE_BYPASS:-false}" = "true" ] && FP_ARGS+=(--disable-signature-verification)
+  [ -n "${FP_KAORIOS:-}" ] && [ "${FP_KAORIOS}" != "none" ] && FP_ARGS+=(--kaorios "$FP_KAORIOS")
+  [ "${FP_CN_NOTIF:-false}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
+  [ "${FP_THEME_FIX:-false}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
+  [ "${FP_POWER_MENU:-false}" = "true" ] && FP_ARGS+=(--extended-power-menu)
+  [ "${FP_HYPEROS4_SYSUI:-false}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
+  [ "${FP_PLUGIN_MODE:-}" = "hyperos4-ht" ] && FP_ARGS+=(--hyperos4-systemui-mods)
+  bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[WARNING] framework-patcher failed"
+fi
