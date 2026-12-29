@@ -1,0 +1,147 @@
+name: XiaomiOS ROM Build 2026
+
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'URL of the ROM to build'
+        required: true
+      builder_name:
+        description: 'Tên người build'
+        required: false
+      builder_id:
+        description: 'ID người build'
+        required: false
+      fp_enable:
+        description: 'FrameworkPatcher: bật patcher.sh'
+        type: boolean
+        default: false
+      fp_region:
+        description: 'FrameworkPatcher: rom region'
+        type: choice
+        options: [global, cn]
+        default: global
+      fp_signature_bypass:
+        description: 'FrameworkPatcher: signature bypass'
+        type: boolean
+        default: false
+      fp_kaorios:
+        description: 'FrameworkPatcher: Kaorios version'
+        type: choice
+        options: [none, 1.0.9, 2.0.6.2, 2.0.6.4]
+        default: none
+      fp_cn_notif:
+        description: 'FrameworkPatcher: CN notification fix'
+        type: boolean
+        default: false
+      fp_theme_fix:
+        description: 'FrameworkPatcher: fix theme reset'
+        type: boolean
+        default: false
+      fp_power_menu:
+        description: 'FrameworkPatcher: extended power menu'
+        type: boolean
+        default: false
+      fp_hyperos4_sysui:
+        description: 'FrameworkPatcher: HyperOS4 SystemUI mods'
+        type: boolean
+        default: false
+      fp_plugin_mode:
+        description: 'FrameworkPatcher: plugin mode'
+        type: choice
+        options: [none, nothing_freestyle, hyperos4-ht]
+        default: none
+      
+jobs:
+  Initialize:
+    runs-on: ubuntu-latest
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+      FP_ENABLE: ${{ inputs.fp_enable }}
+      FP_REGION: ${{ inputs.fp_region }}
+      FP_SIGNATURE_BYPASS: ${{ inputs.fp_signature_bypass }}
+      FP_KAORIOS: ${{ inputs.fp_kaorios }}
+      FP_CN_NOTIF: ${{ inputs.fp_cn_notif }}
+      FP_THEME_FIX: ${{ inputs.fp_theme_fix }}
+      FP_POWER_MENU: ${{ inputs.fp_power_menu }}
+      FP_HYPEROS4_SYSUI: ${{ inputs.fp_hyperos4_sysui }}
+      FP_PLUGIN_MODE: ${{ inputs.fp_plugin_mode }}
+    steps:
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@master
+        with:
+          swap-size-mb: 1024
+          root-reserve-mb: 512
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+
+      - name: Clean All Unused file,application
+        run: |
+          docker rmi `docker images -q` || true
+          sudo apt-get -y purge azure-cli ghc* zulu* hhvm llvm* firefox google* dotnet* powershell mysql* php* || true
+          sudo apt-get -y autoremove --purge || true
+          sudo rm -rf /usr/share/dotnet /etc/mysql /etc/php || true
+          sudo apt-get -y autoclean || true
+          sudo apt-get clean || true
+
+      - name: Checkout repository
+        uses: actions/checkout@main
+
+      - name: Start Notify
+        run: |
+          pip install requests
+          python notify.py start "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Set up Time
+        run: |
+          echo "Setting Vienam timezone"
+          sudo timedatectl set-timezone Asia/Ho_Chi_Minh
+          
+      - name: Install OpenJDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Stuff
+        run: |
+          sudo bash setup.sh
+        
+      - name: Giving permission
+        run: |
+          sudo chmod 777 -R *
+
+      - name: Build ROM...
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+        run: |
+          sudo -E bash build.sh "$INPUT_URL" "${{ github.repository }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Pack ROM...
+        run: |
+          python notify.py pack "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          sudo bash packROM.sh
+
+      - name: Setup Rclone...
+        run: |
+          cat << 'EOF' > rclone.conf
+          ${{ secrets.RCLONE_DRIVE_CONFIG }}
+          EOF
+          
+      - name: Upload ROM...
+        run: |
+          python notify.py upload "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          sudo -E bash uploadROM.sh
+      
+      - name: Success Notification
+        if: success()
+        run: |
+          python notify.py success "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+
+      - name: Failure Notification
+        if: failure()
+        run: |
+          python notify.py fail "${{ github.repository }}" "${{ inputs.input_url }}" "xiaomi" "${{ inputs.builder_name }}" "${{ inputs.builder_id }}"
+          
