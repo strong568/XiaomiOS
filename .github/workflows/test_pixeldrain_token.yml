@@ -1,0 +1,22 @@
+name: Test Pixeldrain Token
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create test file
+        run: echo "XiaomiOS pixeldrain token test $(date -u +%FT%TZ)" > test.txt
+
+      - name: Upload to Pixeldrain
+        env:
+          PIXELDRAIN_API_KEY: ${{ secrets.PIXELDRAIN_API_KEY }}
+        run: |
+          if [ -z "$PIXELDRAIN_API_KEY" ]; then echo "::error::Chưa có secret PIXELDRAIN_API_KEY"; exit 1; fi
+          RESP=$(curl -s -u ":$PIXELDRAIN_API_KEY" -F "file=@test.txt" https://pixeldrain.com/api/file)
+          echo "$RESP"
+          ID=$(echo "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin).get('id',''))")
+          if [ -z "$ID" ]; then echo "::error::Upload thất bại, token sai hoặc hết hạn"; exit 1; fi
+          echo "Token OK: https://pixeldrain.com/u/$ID" >> "$GITHUB_STEP_SUMMARY"
