@@ -97,7 +97,7 @@ elif [[ ${is_base_rom_eu} == true ]]; then
     unpack "Extracting files from BASEROM [super.img]"
     unzip -q "${baserom}" '*super.img*' -d build/baserom/ || error "Extracting [super.img] error"
     
-    super_dir=$(dirname $(find build/baserom -name "*super.img.0*" | head -n 1))
+    super_first=$(find build/baserom -name "*super.img.0*" | head -n 1); [ -n "$super_first" ] && super_dir=$(dirname "$super_first") || super_dir=""
     if [ -z "$super_dir" ]; then
         super_dir="build/baserom/images"
     fi
