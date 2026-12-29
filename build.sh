@@ -95,7 +95,8 @@ elif [[ ${baserom_type} == 'br' ]]; then
     unpack "File new.dat.br extracted."
 elif [[ ${is_base_rom_eu} == true ]]; then
     unpack "Extracting files from BASEROM [super.img]"
-    unzip -q "${baserom}" '*super.img*' -d build/baserom/ || error "Extracting [super.img] error"
+    unzip -q "${baserom}" '*super.img*' -d build/baserom/ || true
+    find build/baserom -name "*super*" -exec ls -lh {} \;
     
     super_first=$(find build/baserom -name "*super.img.0*" | head -n 1); [ -n "$super_first" ] && super_dir=$(dirname "$super_first") || super_dir=""
     if [ -z "$super_dir" ]; then
