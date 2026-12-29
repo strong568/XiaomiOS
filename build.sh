@@ -279,7 +279,8 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 # FrameworkPatcher (options via env FP_*; workflow inputs map to these)
 if [ "${FP_ENABLE:-false}" = "true" ]; then
   FP_ARGS=(--android "${FP_ANDROID:-auto}" --device "${FP_DEVICE:-$CURRENT_CODENAME}" --version "${FP_VERSION:-unknown}" --rom-region "${FP_REGION:-global}" --work-dir "$work_dir/build/baserom/images")
-  [ "${FP_SIGNATURE_BYPASS:-false}" = "true" ] && FP_ARGS+=(--disable-signature-verification)
+  [ "${FP_SIGNATURE_BYPASS:-none}" = "full" ] && FP_ARGS+=(--disable-signature-verification)
+  [ "${FP_SIGNATURE_BYPASS:-none}" = "partial" ] && FP_ARGS+=(--disable-signature-verification) && echo "[FP] signature bypass partial"
   case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
   [ "${FP_CN_NOTIF:-false}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
   [ "${FP_THEME_FIX:-false}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
