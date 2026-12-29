@@ -8,7 +8,7 @@ MODE="${1:-none}"; ROM="${2:?rom dir}"
 PREFIX="Lang_VI_"; [ "$MODE" = "multilanguage" ] && PREFIX="Lang_ALL_"
 URL=""
 for page in $(seq 1 20); do
-  JSON=$(curl -s "https://api.github.com/repos/strong568/XiaomiOS/releases?per_page=100&page=$page")
+  JSON=$(curl -s ${GITHUB_TOKEN:+-H "Authorization: Bearer $GITHUB_TOKEN"} "https://api.github.com/repos/strong568/XiaomiOS/releases?per_page=100&page=$page")
   [ "$JSON" = "[]" ] && break
   URL=$(echo "$JSON" | grep -oE '"browser_download_url": "[^"]+"' | cut -d'"' -f4 | grep "/download/${PREFIX}" | grep -iE "HyperOS4-Lang" | head -1 || true)
   [ -n "$URL" ] && break
