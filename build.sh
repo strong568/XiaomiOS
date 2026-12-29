@@ -102,11 +102,14 @@ elif [[ ${is_base_rom_eu} == true ]]; then
         super_dir="build/baserom/images"
     fi
 
-    unpack "Merging super.img.* into super.img"
-    if [ -x "/usr/bin/simg2img" ]; then
-        /usr/bin/simg2img ${super_dir}/*super.img.* build/baserom/super.img
+    if ls ${super_dir}/*super.img.* >/dev/null 2>&1; then
+        unpack "Merging super.img.* into super.img"
+        simg2img ${super_dir}/*super.img.* build/baserom/super.img || cp ${super_dir}/*super.img.* build/baserom/super.img
+    elif [ -f build/baserom/super.img ]; then
+        unpack "super.img already present, skip merge"
     else
-        simg2img ${super_dir}/*super.img.* build/baserom/super.img
+        single_super=$(find build/baserom -name "super.img" | head -n 1)
+        [ -n "$single_super" ] && mv "$single_super" build/baserom/super.img
     fi
 
     if [[ ! -s build/baserom/super.img ]]; then
