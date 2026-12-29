@@ -291,11 +291,11 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 # FrameworkPatcher + PowerKeeper (mặc định patch, CN hay Global)
 if [ "${FP_ENABLE:-true}" = "true" ]; then
   bash $work_dir/bin/fetch_language.sh "${FP_LANGUAGE:-none}" $work_dir/build/baserom/images || true
-  python3 $work_dir/framework-patcher/scripts/patches/hyperht_extras.py $work_dir/build/baserom/images || true
+  python3 $work_dir/framework-patcher/scripts/patches/hyperht_extras.py --root $work_dir/build/baserom/images || true
   python3 $work_dir/framework-patcher/scripts/patches/gms_intl_permissions.py $work_dir/build/baserom/images || true
   PK=$(find $work_dir/build/baserom/images -iname "PowerKeeper.apk" | head -1)
   [ -n "$PK" ] && cp -f "$PK" $work_dir/build/baserom/images/PowerKeeper.apk
-  FP_ARGS=(--android "${FP_ANDROID:-17}" --device "${FP_DEVICE:-device}" --version "${FP_VERSION:-OS4}" --region "${FP_REGION:-cn}" --work-dir $work_dir/build/baserom/images)
+  FP_ARGS=(--android "${FP_ANDROID:-17}" --device "${FP_DEVICE:-device}" --version "${FP_VERSION:-OS4}" --rom-region "${FP_REGION:-cn}" --work-dir $work_dir/build/baserom/images)
   [ "${FP_SIGNATURE_BYPASS:-full}" = "full" ] && FP_ARGS+=(--disable-signature-verification)
   case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
   [ "${FP_CN_NOTIF:-true}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
