@@ -278,3 +278,31 @@ else
 fi
 
 find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /dev/null || true
+
+# FrameworkPatcher + PowerKeeper (mặc định patch, CN hay Global)
+if [ "${FP_ENABLE:-true}" = "true" ]; then
+  bash $work_dir/bin/fetch_language.sh "${FP_LANGUAGE:-none}" $work_dir/build/baserom/images || true
+  python3 $work_dir/framework-patcher/scripts/patches/hyperht_extras.py $work_dir/build/baserom/images || true
+  python3 $work_dir/framework-patcher/scripts/patches/gms_intl_permissions.py $work_dir/build/baserom/images || true
+  PK=$(find $work_dir/build/baserom/images -iname "PowerKeeper.apk" | head -1)
+  [ -n "$PK" ] && cp -f "$PK" $work_dir/build/baserom/images/PowerKeeper.apk
+  FP_ARGS=(--android "${FP_ANDROID:-17}" --device "${FP_DEVICE:-device}" --version "${FP_VERSION:-OS4}" --region "${FP_REGION:-cn}" --work-dir $work_dir/build/baserom/images)
+  [ "${FP_SIGNATURE_BYPASS:-full}" = "full" ] && FP_ARGS+=(--disable-signature-verification)
+  case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
+  [ "${FP_CN_NOTIF:-true}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
+  [ "${FP_THEME_FIX:-true}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
+  [ "${FP_POWER_MENU:-true}" = "true" ] && FP_ARGS+=(--extended-power-menu)
+  [ "${FP_HYPEROS4_SYSUI:-true}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
+  [ -n "${FP_PLUGIN_MODE:-}" ] && [ "${FP_PLUGIN_MODE}" != "none" ] && FP_ARGS+=(--systemui-plugin-mode "$FP_PLUGIN_MODE")
+  bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[FP] patcher warning"
+  # PowerKeeper đã patch -> đưa về đúng vị trí gốc
+  if [ -n "$PK" ] && [ -f $work_dir/build/baserom/images/PowerKeeper.apk ]; then
+    cp -f $work_dir/build/baserom/images/PowerKeeper.apk "$PK"
+    rm -f $work_dir/build/baserom/images/PowerKeeper.apk
+    echo "[FP] PowerKeeper patched -> $PK"
+  fi
+  if [ "${FP_TOOL:-none}" = "nishtools" ]; then
+    mkdir -p $work_dir/build/baserom/images/product/app/PifManager
+    cp -f $work_dir/framework-patcher/templates/nishtools/PifManager.apk $work_dir/build/baserom/images/product/app/PifManager/ 2>/dev/null || echo "[FP] PifManager.apk chưa có"
+  fi
+fi
