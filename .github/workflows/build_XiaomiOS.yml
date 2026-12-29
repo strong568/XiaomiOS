@@ -30,7 +30,7 @@ on:
         description: 'Ngôn ngữ (base CN): vn-only / multilanguage, cả hai lấy overlay từ XiaomiOS'
         type: choice
         options: [none, vn-only, multilanguage]
-        default: none
+        default: vn-only
       fp_tool:
         description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR)'
         type: choice
