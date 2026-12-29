@@ -103,7 +103,14 @@ elif [[ ${is_base_rom_eu} == true ]]; then
         super_dir="build/baserom/images"
     fi
 
-    if ls ${super_dir}/*super.img.* >/dev/null 2>&1; then
+    # super custom: .zst/.lz4/.gz/.xz/.bz2 decompress (từ extract yml process_super_image)
+    for comp in build/baserom/super.img.zst build/baserom/images/super.img.zst; do
+      [ -f "$comp" ] && zstd -d -f "$comp" -o build/baserom/super.img && rm -f "$comp"
+    done
+    for comp in build/baserom/super.img.lz4; do [ -f "$comp" ] && lz4 -d -f "$comp" build/baserom/super.img; done
+    for comp in build/baserom/super.img.gz; do [ -f "$comp" ] && gzip -dc "$comp" > build/baserom/super.img; done
+    for comp in build/baserom/super.img.xz; do [ -f "$comp" ] && xz -dc "$comp" > build/baserom/super.img; done
+    if [ -s build/baserom/super.img ]; then unpack "super.img from compressed"; elif ls ${super_dir}/*super.img.* >/dev/null 2>&1; then
         unpack "Merging super.img.* into super.img"
         simg2img ${super_dir}/*super.img.* build/baserom/super.img || cp ${super_dir}/*super.img.* build/baserom/super.img
     elif [ -f build/baserom/super.img ]; then
