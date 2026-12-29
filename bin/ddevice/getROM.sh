@@ -220,7 +220,15 @@ EOF
             exit 1
         fi
 
-    # ==================== 5. LINK TẢI TRỰC TIẾP KHÁC (Gofile direct, OTA Aliyun...) ====================
+    # ==================== 5. HUGGING FACE (giữ đúng tên file như extract yml) ====================
+    elif [[ "${baserom}" =~ huggingface\.co ]]; then
+        hf_url="${baserom/\/blob\//\/resolve\/}"
+        raw_name=$(basename "${hf_url%%\?*}")
+        clean_name=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.unquote(sys.argv[1]))' "$raw_name")
+        [ -z "$clean_name" ] && clean_name="hf_rom.zip"
+        aria2c -x 16 -s 16 -k 1M --file-allocation=none -U "$USER_AGENT" "$hf_url" -o "$clean_name"
+
+    # ==================== 6. LINK TẢI TRỰC TIẾP KHÁC (Gofile direct, OTA Aliyun...) ====================
     else
         aria2c --max-download-limit=1024M \
                --file-allocation=none \
