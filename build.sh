@@ -118,6 +118,7 @@ elif [[ ${is_base_rom_eu} == true ]]; then
         exit 1
     fi
 
+    python3 $work_dir/bin/fast_lpunpack.py build/baserom/super.img build/baserom/images || true
     rm -rf ${super_dir}/*super.img.*
     unpack "[super.img] extracted."
 
