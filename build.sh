@@ -295,6 +295,7 @@ if [ "${FP_ENABLE:-true}" = "true" ]; then
   [ "${FP_HYPEROS4_SYSUI:-true}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
   [ -n "${FP_PLUGIN_MODE:-}" ] && [ "${FP_PLUGIN_MODE}" != "none" ] && FP_ARGS+=(--systemui-plugin-mode "$FP_PLUGIN_MODE")
   bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[FP] patcher warning"
+  python3 $work_dir/framework-patcher/scripts/patches/fcmfix_hypergms.py --dir $work_dir/build/baserom/images || true
   # PowerKeeper đã patch -> đưa về đúng vị trí gốc
   if [ -n "$PK" ] && [ -f $work_dir/build/baserom/images/PowerKeeper.apk ]; then
     cp -f $work_dir/build/baserom/images/PowerKeeper.apk "$PK"
