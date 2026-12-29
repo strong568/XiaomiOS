@@ -278,22 +278,16 @@ find "$work_dir/build/baserom/images/" -exec touch -t 200901010000.00 {} + 2> /d
 
 # FrameworkPatcher (options via env FP_*; workflow inputs map to these)
 if [ "${FP_ENABLE:-false}" = "true" ]; then
-  # Chỉ dùng 1 trong 3: Kaorios / Nishtools / NFR
-  FP_TOOL_COUNT=0
-  [ -n "${FP_KAORIOS:-}" ] && [ "${FP_KAORIOS}" != "none" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
-  [ "${FP_NISHTOOLS:-false}" = "true" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
-  [ "${FP_NFR:-false}" = "true" ] && FP_TOOL_COUNT=$((FP_TOOL_COUNT+1))
-  if [ "$FP_TOOL_COUNT" -gt 1 ]; then echo "[ERROR] Chỉ dùng 1 trong 3: Kaorios / Nishtools / NFR"; exit 1; fi
   FP_ARGS=(--android "${FP_ANDROID:-auto}" --device "${FP_DEVICE:-$CURRENT_CODENAME}" --version "${FP_VERSION:-unknown}" --rom-region "${FP_REGION:-global}" --work-dir "$work_dir/build/baserom/images")
   [ "${FP_SIGNATURE_BYPASS:-false}" = "true" ] && FP_ARGS+=(--disable-signature-verification)
-  [ -n "${FP_KAORIOS:-}" ] && [ "${FP_KAORIOS}" != "none" ] && FP_ARGS+=(--kaorios "$FP_KAORIOS")
+  case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
   [ "${FP_CN_NOTIF:-false}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
   [ "${FP_THEME_FIX:-false}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
   [ "${FP_POWER_MENU:-false}" = "true" ] && FP_ARGS+=(--extended-power-menu)
   [ "${FP_HYPEROS4_SYSUI:-false}" = "true" ] && FP_ARGS+=(--hyperos4-systemui-mods)
   [ "${FP_PLUGIN_MODE:-}" = "hyperos4-ht" ] && FP_ARGS+=(--hyperos4-systemui-mods)
 
-  [ "${FP_NISHTOOLS:-false}" = "true" ] && cp -f $work_dir/framework-patcher/templates/nishtools/PifManager.apk $work_dir/build/baserom/images/product/app/ 2>/dev/null || true
-  [ "${FP_NFR:-false}" = "true" ] && python3 $work_dir/framework-patcher/scripts/patches/nfr_patcher.py --help >/dev/null 2>&1 && echo "[FP] NFR enabled (run nfr_patcher in patch step)" || true
+  [ "${FP_TOOL:-none}" = "nishtools" ] && cp -f $work_dir/framework-patcher/templates/nishtools/PifManager.apk $work_dir/build/baserom/images/product/app/ 2>/dev/null || true
+  [ "${FP_TOOL:-none}" = "nfr" ] && python3 $work_dir/framework-patcher/scripts/patches/nfr_patcher.py --help >/dev/null 2>&1 && echo "[FP] NFR enabled (run nfr_patcher in patch step)" || true
   bash $work_dir/framework-patcher/patcher.sh "${FP_ARGS[@]}" || echo "[WARNING] framework-patcher failed"
 fi
