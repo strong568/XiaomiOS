@@ -235,6 +235,12 @@ EOF
 
     # Bắt file zip ROM vừa tải về (ưu tiên file dung lượng lớn nhất)
     downloaded_zip=$(ls -S *.zip 2>/dev/null | head -n 1)
+    # HF redirect lưu file theo tên hash không đuôi .zip -> đổi tên
+    if [ -z "$downloaded_zip" ]; then
+        for f in $(ls -S 2>/dev/null | head -5); do
+            if [ -f "$f" ] && head -c2 "$f" | grep -q PK; then mv "$f" rom_baserom.zip; downloaded_zip=rom_baserom.zip; break; fi
+        done
+    fi
     if [ -n "$downloaded_zip" ] && [ -f "$downloaded_zip" ]; then
         baserom="$downloaded_zip"
     else
