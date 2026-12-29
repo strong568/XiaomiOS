@@ -22,9 +22,10 @@ on:
         options: [global, cn]
         default: global
       fp_signature_bypass:
-        description: 'FrameworkPatcher: signature bypass'
-        type: boolean
-        default: false
+        description: 'FrameworkPatcher: signature bypass hoàn toàn (DSV)'
+        type: choice
+        options: [none, full]
+        default: full
       fp_tool:
         description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR)'
         type: choice
