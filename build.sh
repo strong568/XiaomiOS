@@ -263,6 +263,10 @@ bash $work_dir/bin/modfile/Universal/insfile.sh
 bash $work_dir/bin/modfile/UpdateFile/insupdate.sh
 bash $work_dir/bin/package/patchpackage.sh
 
+# FrameworkPatcher innovations: HyperHT extras + GMS international permissions
+python3 $work_dir/framework-patcher/scripts/patches/hyperht_extras.py $work_dir/build/baserom/images || echo "[WARNING] hyperht_extras failed"
+python3 $work_dir/framework-patcher/scripts/patches/gms_intl_permissions.py $work_dir/build/baserom/images || echo "[WARNING] gms_intl_permissions failed"
+
 # ----> ĐIỀU KIỆN ÁP DỤNG ĐỊNH DANH VÀ BẢN QUYỀN <----
 CURRENT_CODENAME="$(cat $work_dir/bin/ddevice/device_f.txt 2>/dev/null)"
 
