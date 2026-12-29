@@ -15,7 +15,7 @@ on:
       fp_enable:
         description: 'FrameworkPatcher: bật patcher.sh'
         type: boolean
-        default: false
+        default: true
       fp_region:
         description: 'FrameworkPatcher: rom region'
         type: choice
