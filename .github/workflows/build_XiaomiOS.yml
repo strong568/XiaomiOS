@@ -26,6 +26,11 @@ on:
         type: choice
         options: [none, full]
         default: full
+      fp_language:
+        description: 'Ngôn ngữ (base CN): vn-only / multilanguage, cả hai lấy overlay từ XiaomiOS'
+        type: choice
+        options: [none, vn-only, multilanguage]
+        default: none
       fp_tool:
         description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR)'
         type: choice
@@ -62,6 +67,7 @@ jobs:
       FP_ENABLE: ${{ inputs.fp_enable }}
       FP_REGION: ${{ inputs.fp_region }}
       FP_SIGNATURE_BYPASS: ${{ inputs.fp_signature_bypass }}
+      FP_LANGUAGE: ${{ inputs.fp_language }}
       FP_TOOL: ${{ inputs.fp_tool }}
       FP_CN_NOTIF: ${{ inputs.fp_cn_notif }}
       FP_THEME_FIX: ${{ inputs.fp_theme_fix }}
