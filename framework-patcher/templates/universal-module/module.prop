@@ -1,0 +1,9 @@
+id=xiaomios_framework_patcher
+name=XiaomiOS Framework Patcher
+version=1.0.0
+versionCode=100
+author=strong568
+description=Universal MIUI / HyperOS Android 12+ Framework Patcher (Magisk, KernelSU, SukiSU, APatch)
+minMagisk=20400
+minApi=31
+requireReboot=true

@@ -1,0 +1,19 @@
+# fakelock — Override bootloader-supplied lock/verified-boot properties directly
+# in /dev/__properties__/ for non-root ROMs (no Magisk/KernelSU required).
+#
+# Required files in /system:
+#   /system/bin/fakelock                   (0755, 0:0, u:object_r:fakelock_exec:s0)
+#   /system/etc/init/fakelock.rc           (0644, 0:0, u:object_r:system_file:s0)
+#   /system/etc/fakelock.conf              (optional, 0644, 0:0, u:object_r:system_file:s0)
+#   /system/etc/selinux/plat_sepolicy.cil  (patched via scripts/patches/fakelock_patcher.py)
+#   /system/etc/selinux/plat_file_contexts (patched via scripts/patches/fakelock_patcher.py)
+
+# Early pass: right after PropertyInit(), before HALs/vendor/zygote start.
+# --init writes counter=0 (matches boot-time init write).
+on early-init
+    exec u:r:fakelock:s0 root root -- /system/bin/fakelock --init
+
+# Late safety pass: catches any prop written later during init/vendor scripts.
+# No-op if values already match; bumps serial + wakes futex only on change.
+on post-fs-data
+    exec u:r:fakelock:s0 root root -- /system/bin/fakelock

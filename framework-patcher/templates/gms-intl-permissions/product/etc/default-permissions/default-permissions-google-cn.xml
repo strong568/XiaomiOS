@@ -1,0 +1,10 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<exceptions>
+  <exception
+    package="com.google.android.printservice.recommendation"
+    sha256-cert-digest="7E:F3:EE:DB:4F:48:EC:F1:1E:31:70:CE:2F:F4:2D:FC:0D:E4:7C:DC:02:45:76:13:32:75:AD:EF:34:AF:AD:E2">
+    <!-- Printer discovery/connection on the local network. -->
+    <permission name="android.permission.ACCESS_LOCAL_NETWORK" fixed="false"/>
+  </exception>
+
+</exceptions>
