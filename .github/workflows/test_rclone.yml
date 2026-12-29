@@ -1,0 +1,36 @@
+name: Test Rclone
+
+on:
+  workflow_dispatch:
+    inputs:
+      remote:
+        description: "Tên remote trong rclone config (vd: gdrive)"
+        required: true
+        default: "gdrive"
+      path:
+        description: "Thư mục đích trên remote"
+        required: false
+        default: "XiaomiOS-test"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install rclone
+        run: curl -fsSL https://rclone.org/install.sh | sudo bash
+
+      - name: Write rclone config from secret
+        env:
+          RCLONE_CONFIG: ${{ secrets.RCLONE_CONFIG }}
+        run: |
+          if [ -z "$RCLONE_CONFIG" ]; then echo "::error::Chưa có secret RCLONE_CONFIG"; exit 1; fi
+          mkdir -p ~/.config/rclone
+          printf '%s' "$RCLONE_CONFIG" > ~/.config/rclone/rclone.conf
+          rclone listremotes
+
+      - name: Upload test file
+        run: |
+          echo "XiaomiOS rclone test $(date -u +%FT%TZ)" > test.txt
+          rclone copy test.txt "${{ inputs.remote }}:${{ inputs.path }}/" -v
+          rclone lsf "${{ inputs.remote }}:${{ inputs.path }}/"
+          echo "Rclone OK: ${{ inputs.remote }}:${{ inputs.path }}/test.txt" >> "$GITHUB_STEP_SUMMARY"
