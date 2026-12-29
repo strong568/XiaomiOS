@@ -25,19 +25,11 @@ on:
         description: 'FrameworkPatcher: signature bypass'
         type: boolean
         default: false
-      fp_kaorios:
-        description: 'FrameworkPatcher: Kaorios version (chỉ dùng 1 trong 3: Kaorios / Nishtools / NFR)'
+      fp_tool:
+        description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR)'
         type: choice
-        options: [none, 1.0.9, 2.0.6.2, 2.0.6.4]
-        default: 2.0.6.2
-      fp_nishtools:
-        description: 'FrameworkPatcher: Nishtools (PifManager) (chỉ dùng 1 trong 3)'
-        type: boolean
-        default: false
-      fp_nfr:
-        description: 'FrameworkPatcher: NFR (chỉ dùng 1 trong 3)'
-        type: boolean
-        default: false
+        options: [none, kaorios-1.0.9, kaorios-2.0.6.2, kaorios-2.0.6.4, nishtools, nfr]
+        default: none
       fp_cn_notif:
         description: 'FrameworkPatcher: CN notification fix'
         type: boolean
@@ -69,9 +61,7 @@ jobs:
       FP_ENABLE: ${{ inputs.fp_enable }}
       FP_REGION: ${{ inputs.fp_region }}
       FP_SIGNATURE_BYPASS: ${{ inputs.fp_signature_bypass }}
-      FP_KAORIOS: ${{ inputs.fp_kaorios }}
-      FP_NISHTOOLS: ${{ inputs.fp_nishtools }}
-      FP_NFR: ${{ inputs.fp_nfr }}
+      FP_TOOL: ${{ inputs.fp_tool }}
       FP_CN_NOTIF: ${{ inputs.fp_cn_notif }}
       FP_THEME_FIX: ${{ inputs.fp_theme_fix }}
       FP_POWER_MENU: ${{ inputs.fp_power_menu }}
