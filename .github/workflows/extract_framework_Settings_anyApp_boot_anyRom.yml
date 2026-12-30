@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       input_url:
-        description: 'Link tải ROM (Direct link / OTA zip / GDrive / Pixeldrain / Gofile / MediaFire / SourceForge / HuggingFace...)'
+        description: 'Link tải ROM (Direct link / OTA zip / GDrive / Pixeldrain http://pixeldra.in/api/file/xxxxx / Gofile / MediaFire / SourceForge / HuggingFace...)'
         required: true
       rom_title:
         description: 'Tên/Mã bản ROM (VD: Munch_kiproject-HOS4-port_OS4.0.2.0.XPKMIXM_encrypt_ki-ker_v2_20261116)'
