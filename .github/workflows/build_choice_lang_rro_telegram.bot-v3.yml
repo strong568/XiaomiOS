@@ -23,7 +23,7 @@ on:
       module_version:
         description: 'Phiên bản module (VD: v2026.12.12)'
         required: false
-        default: 'v2026.12.12'
+        default: 'v2026.12.30'
       builder_name:
         description: 'Tên người thực hiện'
         required: false
