@@ -283,7 +283,7 @@ if [ "${FP_ENABLE:-true}" = "true" ]; then
   [ -n "$PK" ] && cp -f "$PK" $work_dir/build/baserom/images/PowerKeeper.apk
   FP_ARGS=(--android "${FP_ANDROID:-17}" --device "${FP_DEVICE:-device}" --version "${FP_VERSION:-OS4}" --rom-region "${FP_REGION:-cn}" --work-dir $work_dir/build/baserom/images)
   [ "${FP_SIGNATURE_BYPASS:-full}" = "full" ] && FP_ARGS+=(--disable-signature-verification)
-  case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; esac
+  case "${FP_TOOL:-none}" in kaorios-*) FP_ARGS+=(--kaorios "${FP_TOOL#kaorios-}");; kiproject) FP_ARGS+=(--kiproject);; esac
   [ "${FP_CN_NOTIF:-true}" = "true" ] && FP_ARGS+=(--cn-notification-fix)
   [ "${FP_THEME_FIX:-true}" = "true" ] && FP_ARGS+=(--fix-theme-reset)
   [ "${FP_POWER_MENU:-true}" = "true" ] && FP_ARGS+=(--extended-power-menu)
