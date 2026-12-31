@@ -52,6 +52,7 @@ Feature Flags:
   --kaorios-redivision              Enable DEX redivision on 65535-method overflow
   --kaorios-backend <zip>           Override bundled classes.dex / libkaoripif.so from a custom backend ZIP
   --fakegapps                       Standalone FakeGApps signature spoofing for microG (services.jar)
+  --kiproject                       ProjectKi hooks: spoof bootloader locked/green, Pixel XL GPhotos, hide dev (framework.jar)
   --cn-notification-fix             Enable China MIUI/HyperOS Notification & FCM Fix (auto-enabled when --rom-region cn)
   --no-cn-notification-fix          Explicitly disable CN Notification Fix even when --rom-region cn
   --cn-notification-mode <mode>     fcm_surgical (default: biplobsd v1.5 + CnNotifFixHook + WebUI + PowerKeeper) or standard
@@ -135,7 +136,7 @@ main() {
     local fw_jar="" sv_jar="" miui_sv_jar="" miui_fw_jar="" sysui_apk="" plugin_apk="" pk_apk="" device_features_xml=""
 
     local f_sig=0 f_kaorios_109=0 f_kaorios_2062=0 f_kaorios_2064=0 f_cn_notif=0 f_no_cn_notif=0
-    local f_theme_reset=0 f_epm=0 f_h4_sysui=0 f_rotations=0 f_abm=0 f_fps_90_1=0 f_disable_ota=1 f_disable_ota_explicit=0 f_settings_helper=0 f_secure=0 f_gboard=0 f_fakegapps=0 f_lunaris_dolby=0 f_max_freeform=0 f_unlock_ce=0
+    local f_theme_reset=0 f_epm=0 f_h4_sysui=0 f_rotations=0 f_abm=0 f_fps_90_1=0 f_disable_ota=1 f_disable_ota_explicit=0 f_settings_helper=0 f_secure=0 f_gboard=0 f_fakegapps=0 f_kiproject=0 f_lunaris_dolby=0 f_max_freeform=0 f_unlock_ce=0
     local cn_notif_mode="fcm_surgical"
     local plugin_mode="none"
     local build_module=1
@@ -178,6 +179,7 @@ main() {
             --kaorios-redivision) export KAORIOS_REDIVISION=1 ;;
             --kaorios-backend) shift; export KAORIOS_BACKEND_ZIP="${1:-}" ;;
             --fakegapps) f_fakegapps=1; export KAORIOS_FAKEGAPPS=1 ;;
+            --kiproject) f_kiproject=1 ;;
             --cn-notification-fix) f_cn_notif=1 ;;
             --no-cn-notification-fix) f_no_cn_notif=1 ;;
             --cn-notification-mode) shift; cn_notif_mode="${1:-fcm_surgical}" ;;
@@ -248,7 +250,7 @@ main() {
         f_cn_notif=0
     fi
 
-    if [ $f_sig -eq 0 ] && [ $f_kaorios_109 -eq 0 ] && [ $f_kaorios_2062 -eq 0 ] && [ $f_kaorios_2064 -eq 0 ] && [ $f_cn_notif -eq 0 ] && [ $f_theme_reset -eq 0 ] && [ $f_epm -eq 0 ] && [ $f_h4_sysui -eq 0 ] && [ "$plugin_mode" = "none" ] && [ $f_lunaris_dolby -eq 0 ] && [ $f_rotations -eq 0 ] && [ $f_abm -eq 0 ] && [ $f_fps_90_1 -eq 0 ] && [ $f_disable_ota_explicit -eq 0 ] && [ -z "$device_features_xml" ] && [ $f_settings_helper -eq 0 ] && [ $f_secure -eq 0 ] && [ $f_gboard -eq 0 ] && [ $f_max_freeform -eq 0 ] && [ $f_unlock_ce -eq 0 ] && [ $f_fakegapps -eq 0 ]; then
+    if [ $f_sig -eq 0 ] && [ $f_kaorios_109 -eq 0 ] && [ $f_kaorios_2062 -eq 0 ] && [ $f_kaorios_2064 -eq 0 ] && [ $f_cn_notif -eq 0 ] && [ $f_theme_reset -eq 0 ] && [ $f_epm -eq 0 ] && [ $f_h4_sysui -eq 0 ] && [ "$plugin_mode" = "none" ] && [ $f_lunaris_dolby -eq 0 ] && [ $f_rotations -eq 0 ] && [ $f_abm -eq 0 ] && [ $f_fps_90_1 -eq 0 ] && [ $f_disable_ota_explicit -eq 0 ] && [ -z "$device_features_xml" ] && [ $f_settings_helper -eq 0 ] && [ $f_secure -eq 0 ] && [ $f_gboard -eq 0 ] && [ $f_max_freeform -eq 0 ] && [ $f_unlock_ce -eq 0 ] && [ $f_fakegapps -eq 0 ] && [ $f_kiproject -eq 0 ]; then
         err "No features selected. Pass at least one feature flag (e.g. --disable-signature-verification, --kaorios 2.0.6.2, --kaorios 2.0.6.4, --kaorios 1.0.9, --fix-theme-reset, --hyperos4-systemui-mods, --systemui-plugin-mode header_bar, --lunaris-dolby, --max-freeform 6, --unlock-content-extension, --device-features <xml>, --rom-region cn)."
         exit 1
     fi
@@ -374,6 +376,7 @@ main() {
     [ $f_max_freeform -gt 0 ] && features_csv="${features_csv:+$features_csv,}max_freeform_${f_max_freeform}"
     [ $f_unlock_ce -eq 1 ] && features_csv="${features_csv:+$features_csv,}unlock_content_extension"
     [ $f_fakegapps -eq 1 ] && features_csv="${features_csv:+$features_csv,}fakegapps"
+    [ $f_kiproject -eq 1 ] && features_csv="${features_csv:+$features_csv,}kiproject"
 
     log "===================================================="
     log "XiaomiOS Framework Patcher (MIUI/HyperOS Android ${android_ver} / API ${api_level} / Region: ${rom_region})"
@@ -387,7 +390,7 @@ main() {
     if [ $f_cn_notif -eq 1 ] && [ "$cn_notif_mode" = "fcm_surgical" ] && [ -f "$WORK_DIR/services.jar" ] && [ -f "$WORK_DIR/miui-services.jar" ]; then
         defer_cn_smali=1
     fi
-    if [ $f_sig -eq 1 ] || [ $f_kaorios_109 -eq 1 ] || [ $f_kaorios_2062 -eq 1 ] || [ $f_theme_reset -eq 1 ] || [ $f_epm -eq 1 ] || [ $f_h4_sysui -eq 1 ] || [ "$plugin_mode" = "header_bar" ] || [ $f_rotations -eq 1 ] || [ $f_abm -eq 1 ] || [ $f_settings_helper -eq 1 ] || [ $f_secure -eq 1 ] || [ $f_gboard -eq 1 ] || [ $f_max_freeform -gt 0 ] || [ $f_unlock_ce -eq 1 ] || { [ $f_cn_notif -eq 1 ] && { [ $defer_cn_smali -eq 0 ] || [ -f "$WORK_DIR/PowerKeeper.apk" ]; }; }; then
+    if [ $f_sig -eq 1 ] || [ $f_kiproject -eq 1 ] || [ $f_kaorios_109 -eq 1 ] || [ $f_kaorios_2062 -eq 1 ] || [ $f_theme_reset -eq 1 ] || [ $f_epm -eq 1 ] || [ $f_h4_sysui -eq 1 ] || [ "$plugin_mode" = "header_bar" ] || [ $f_rotations -eq 1 ] || [ $f_abm -eq 1 ] || [ $f_settings_helper -eq 1 ] || [ $f_secure -eq 1 ] || [ $f_gboard -eq 1 ] || [ $f_max_freeform -gt 0 ] || [ $f_unlock_ce -eq 1 ] || { [ $f_cn_notif -eq 1 ] && { [ $defer_cn_smali -eq 0 ] || [ -f "$WORK_DIR/PowerKeeper.apk" ]; }; }; then
         need_apktool=1
     fi
     if [ $need_apktool -eq 1 ]; then
@@ -401,7 +404,7 @@ main() {
     fi
 
     # 1. framework.jar (Signature Bypass, Kaorios 1.0.9 / 2.0.6.2, Extended Power Menu, Allow All Rotations, SettingsHelper)
-    if { [ $f_sig -eq 1 ] || [ $f_kaorios_109 -eq 1 ] || [ $f_kaorios_2062 -eq 1 ] || [ $f_epm -eq 1 ] || [ $f_rotations -eq 1 ] || [ $f_settings_helper -eq 1 ]; } && [ -f "$WORK_DIR/framework.jar" ]; then
+    if { [ $f_sig -eq 1 ] || [ $f_kiproject -eq 1 ] || [ $f_kaorios_109 -eq 1 ] || [ $f_kaorios_2062 -eq 1 ] || [ $f_epm -eq 1 ] || [ $f_rotations -eq 1 ] || [ $f_settings_helper -eq 1 ]; } && [ -f "$WORK_DIR/framework.jar" ]; then
         local fw_dir
         fw_dir=$(decompile_jar "$WORK_DIR/framework.jar")
         [ "$android_ver" = "15" ] && python3 "${SCRIPTS_DIR}/patches/invoke_custom_a15.py" --dir "$fw_dir"
@@ -411,6 +414,7 @@ main() {
         [ $f_rotations -eq 1 ] && python3 "${SCRIPTS_DIR}/patches/allow_all_rotations.py" --target framework --dir "$fw_dir"
         [ $f_settings_helper -eq 1 ] && python3 "${SCRIPTS_DIR}/patches/settings_helper.py" --dir "$fw_dir" --pack-dir "${PROJECT_ROOT}/templates/smali-packs/SettingsHelper"
         [ $f_kaorios_2062 -eq 1 ] && python3 "${SCRIPTS_DIR}/patches/kaorios_2062.py" --target framework --dir "$fw_dir" --payload-smali "$KAORIOS_2062_SMALI_DIR"
+        [ $f_kiproject -eq 1 ] && python3 "${SCRIPTS_DIR}/patches/kiproject.py" --target framework --dir "$fw_dir"
         recompile_jar "$WORK_DIR/framework.jar" >/dev/null
         rm -rf "$fw_dir"
     fi
