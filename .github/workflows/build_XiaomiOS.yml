@@ -32,9 +32,9 @@ on:
         options: [none, vn-only, multilanguage]
         default: none
       fp_tool:
-        description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR)'
+        description: 'FrameworkPatcher: tool (chỉ chọn 1: Kaorios / Nishtools / NFR / Kiproject)'
         type: choice
-        options: [none, kaorios-1.0.9, kaorios-2.0.6.2, kaorios-2.0.6.4, nishtools, nfr]
+        options: [none, kaorios-1.0.9, kaorios-2.0.6.2, kaorios-2.0.6.4, nishtools, nfr, kiproject]
         default: none
       fp_cn_notif:
         description: 'FrameworkPatcher: CN notification fix'
