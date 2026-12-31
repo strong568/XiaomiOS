@@ -1,0 +1,90 @@
+name: Kiproject framework extract
+on:
+  workflow_dispatch:
+    inputs:
+      input_url:
+        description: 'Kiproject ROM zip URL'
+        required: true
+        default: 'https://huggingface.co/Strong568/Mirror-Cloud/resolve/main/Munch_kiproject-HOS4-port-hongkong-latest-stable-version-dsv-decrypt-twrp-OS4.0.8.0XFRMIXM_noroiSU_ki-kernel_v1.7_20261220.zip'
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: easimon/maximize-build-space@master
+        with:
+          swap-size-mb: 1024
+          root-reserve-mb: 512
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+      - uses: actions/checkout@v4
+      - name: Download and unpack super
+        env:
+          INPUT_URL: ${{ inputs.input_url }}
+        run: |
+          set -eux
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd unzip e2fsprogs file aria2 >/dev/null
+          mkdir -p work/collect work/parts work/fs
+          aria2c -x16 -s16 -k1M -o work/ki.zip "$INPUT_URL" || curl -L --retry 3 -o work/ki.zip "$INPUT_URL"
+          ls -lh work/ki.zip
+          unzip -l work/ki.zip | tee work/collect/zip-list.txt
+          unzip -o work/ki.zip -d work/rom >/dev/null
+          find work/rom -maxdepth 3 -type f | sort | tee work/collect/rom-files.txt
+          SUPER=$(find work/rom -iname 'super.img*' | head -1)
+          echo "SUPER=$SUPER"
+          case "$SUPER" in
+            *.zst) zstd -d -f "$SUPER" -o work/super.img ;;
+            *.lz4) lz4 -d -f "$SUPER" work/super.img ;;
+            *) cp -f "$SUPER" work/super.img ;;
+          esac
+          ls -lh work/super.img
+          chmod +x bin/Linux/x86_64/lpunpack bin/Linux/x86_64/extract.erofs || true
+          bin/Linux/x86_64/lpunpack work/super.img work/parts || python3 bin/lpunpack.py work/super.img work/parts || true
+          ls -lh work/parts | tee work/collect/partitions.txt
+      - name: Extract partitions and collect
+        run: |
+          set -ux
+          for img in work/parts/*.img; do
+            name=$(basename "$img" .img)
+            case "$name" in system*|product*|mi_ext*|vendor*) ;; *) continue;; esac
+            mkdir -p "work/fs/$name"
+            file "$img" | tee -a work/collect/fs-types.txt
+            if file "$img" | grep -qi erofs; then
+              bin/Linux/x86_64/extract.erofs -i "$img" -o "work/fs/$name" -x -f || true
+            else
+              debugfs -R "rdump / work/fs/$name" "$img" 2>/dev/null || true
+              if [ -z "$(ls -A work/fs/$name 2>/dev/null)" ]; then
+                sudo mount -o loop,ro "$img" "work/fs/$name" && sudo cp -a "work/fs/$name/." "work/fs/${name}-copy/" 2>/dev/null || true
+                sudo umount "work/fs/$name" || true
+                [ -d "work/fs/${name}-copy" ] && mv "work/fs/${name}-copy"/* "work/fs/$name/" 2>/dev/null || true
+              fi
+            fi
+          done
+          find work/fs -maxdepth 3 | head -200
+          # collect jars/settings/props/overlays of interest, keep relative path
+          cd work/fs
+          find . -type f \( -name 'framework.jar' -o -name 'services.jar' -o -name 'miui-framework.jar' -o -name 'miui-services.jar' -o -name 'Settings.apk' -o -name 'MISettings.apk' -o -name '*ProjectKi*' -o -name 'build.prop' -o -name 'keybox*' -o -iname '*tricky*' -o -iname '*pif*' -o -iname '*kaori*' -o -iname '*fakelock*' \) -print0 | while IFS= read -r -d '' f; do
+            mkdir -p "../collect/$(dirname "$f")"; cp -f "$f" "../collect/$f" || true
+          done
+          cd ../..
+          find work/fs -type f > work/collect/all-files.txt
+          grep -iE 'keybox|tricky|pif|kaori|fakelock|ProjectKi|spoof' work/collect/all-files.txt > work/collect/integrity-files.txt || true
+          grep -R -iE 'verifiedbootstate|flash.locked|vbmeta.device_state|spoof|gphotos|photos' work/collect --include='*.prop' > work/collect/props-grep.txt || true
+          find work/collect -type f -exec ls -lh {} \;
+          du -sh work/collect
+          cd work && zip -qr kiproject-framework-extract.zip collect && ls -lh kiproject-framework-extract.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiproject-framework-extract
+          path: work/kiproject-framework-extract.zip
+          retention-days: 7
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: kiproject-extract-${{ github.run_number }}
+          name: Kiproject framework extract ${{ github.run_number }}
+          files: work/kiproject-framework-extract.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
