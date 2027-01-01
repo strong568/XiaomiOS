@@ -22,7 +22,7 @@ jobs:
         env: {URL: "${{ inputs.rom_url }}"}
         run: |
           mkdir -p out work && cd work
-          aria2c -x16 -s16 -j16 --file-allocation=none -o rom.zip "$URL"
+          aria2c -x16 -s16 -j16 --file-allocation=none --max-tries=5 --retry-wait=10 -o rom.zip "$URL" || aria2c -x8 -s8 --file-allocation=none -c -o rom.zip "$URL"
           ls -lh rom.zip; sha256sum rom.zip | tee ../out/rom.sha256
           python3 - <<'PY' | tee ../out/zip-list.txt
           import zipfile
@@ -44,7 +44,7 @@ jobs:
           SUPER=$(find zipx -name 'super.img*' | head -1); echo "SUPER=$SUPER"
           case "$SUPER" in *.zst) zstd -d -f "$SUPER" -o super.img;; *.lz4) lz4 -d -f "$SUPER" super.img;; *) cp "$SUPER" super.img;; esac
           ls -lh super.img
-          python3 ../bin/lpunpack.py --info super.img parts > ../out/super-info.txt 2>&1; cat ../out/super-info.txt
+          python3 ../bin/lpunpack.py --info super.img parts > ../out/super-info.txt 2>&1 || python3 ../bin/fast_lpunpack.py super.img parts >> ../out/super-info.txt 2>&1 || true; cat ../out/super-info.txt; ls -lh parts/
           ls -lh parts/ || true
       - name: inspect partitions
         run: |
