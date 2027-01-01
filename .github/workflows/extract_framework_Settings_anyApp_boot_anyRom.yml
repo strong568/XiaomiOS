@@ -261,7 +261,7 @@ jobs:
       - name: Download & Unpack Partitions
         env:
           INPUT_URL: ${{ inputs.input_url }}
-          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONFIG }}
           GDRIVE_COOKIES: ${{ secrets.GDRIVE_COOKIES }}
           INC_BOOT_IMGS: ${{ inputs.include_boot_imgs }}
         run: |
@@ -542,15 +542,52 @@ jobs:
                     curl -fsSL https://rclone.org/install.sh | bash >/dev/null
                   fi
                   mkdir -p /tmp/rclone_cfg
-                  printf '%s' "$RCLONE_CONF" | tr -d '\r\n ' | base64 -d > /tmp/rclone_cfg/rclone.conf
 
-                  local remote_name="gdrive:"
-                  if ! rclone listremotes --config /tmp/rclone_cfg/rclone.conf | grep -q "^gdrive:$"; then
-                    remote_name=$(rclone listremotes --config /tmp/rclone_cfg/rclone.conf | head -n 1)
+                  local cfg_file="/tmp/rclone_cfg/rclone.conf"
+                  local cfg_mode=""
+                  cfg_mode=$(printf '%s' "$RCLONE_CONF" | python3 -c '
+          import base64, re, sys
+          out_path = sys.argv[1]
+          raw = sys.stdin.read().lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+          sec = re.compile(r"(?m)^\s*\[[^\]\r\n]+\]\s*$")
+          if not raw:
+              print("EMPTY")
+          elif sec.search(raw):
+              with open(out_path, "w", encoding="utf-8") as f:
+                  f.write(raw + "\n")
+              print("PLAIN")
+          else:
+              c = re.sub(r"\s+", "", raw).rstrip("=")
+              ok = False
+              if c and re.fullmatch(r"[A-Za-z0-9+/_-]+", c):
+                  cp = c + "=" * ((4 - len(c) % 4) % 4)
+                  for fn in (lambda s: base64.b64decode(s, validate=True), lambda s: base64.urlsafe_b64decode(s)):
+                      try:
+                          d = fn(cp).decode("utf-8").lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+                          if sec.search(d):
+                              with open(out_path, "w", encoding="utf-8") as f:
+                                  f.write(d + "\n")
+                              ok = True
+                              break
+                      except Exception:
+                          pass
+              print("BASE64" if ok else "INVALID")
+          ' "$cfg_file" 2>/dev/null) || cfg_mode="INVALID"
+
+                  local remote_name=""
+                  if [ "$cfg_mode" = "PLAIN" ] || [ "$cfg_mode" = "BASE64" ]; then
+                    chmod 600 "$cfg_file"
+                    echo "[INFO] Đã nạp RCLONE_CONFIG dạng $cfg_mode."
+                    remote_name="gdrive:"
+                    if ! rclone listremotes --config "$cfg_file" 2>/dev/null | grep -q "^gdrive:$"; then
+                      remote_name=$(rclone listremotes --config "$cfg_file" 2>/dev/null | head -n 1 || true)
+                    fi
+                  else
+                    echo "[WARN] RCLONE_CONFIG không đúng định dạng plain text hay base64 ($cfg_mode)."
                   fi
 
                   if [ -n "$remote_name" ] && rclone backend copyid "$remote_name" "$file_id" "$work_dir/" \
-                    --config /tmp/rclone_cfg/rclone.conf \
+                    --config "$cfg_file" \
                     --drive-acknowledge-abuse \
                     --stats 5s -v; then
                     gd_ok=true
