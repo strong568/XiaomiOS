@@ -44,7 +44,7 @@ jobs:
           SUPER=$(find zipx -name 'super.img*' | head -1); echo "SUPER=$SUPER"
           case "$SUPER" in *.zst) zstd -d -f "$SUPER" -o super.img;; *.lz4) lz4 -d -f "$SUPER" super.img;; *) cp "$SUPER" super.img;; esac
           ls -lh super.img
-          python3 ../bin/fast_lpunpack.py super.img parts || python3 ../bin/lpunpack.py super.img parts || true
+          python3 ../bin/lpunpack.py --info super.img parts > ../out/super-info.txt 2>&1; cat ../out/super-info.txt
           ls -lh parts/ || true
       - name: inspect partitions
         run: |
@@ -97,6 +97,23 @@ jobs:
           VB=$(find zipx -name 'vbmeta*.img' | head -1)
           if [ -n "$VB" ]; then python3 -c "import sys;d=open(sys.argv[1],'rb').read(256);print(d[:4]);import struct;print('flags',struct.unpack('>I',d[120:124])[0])" "$VB" | tee ../out/vbmeta.txt; fi
           find zipx -name 'updater-script' -exec cp {} ../out/updater-script.txt \; -exec head -n 80 {} \;
+      - name: vendor odm mi_ext via mount
+        run: |
+          cd work; mkdir -p mnt ../out/vendor
+          for img in parts/vendor*.img parts/odm*.img parts/mi_ext*.img; do
+            [ -f "$img" ] || continue; name=$(basename "$img" .img); echo "== $name $(stat -c%s "$img") $(file -b "$img")"
+            sudo mount -o loop,ro "$img" mnt 2>/dev/null || sudo mount -t erofs -o loop,ro "$img" mnt 2>/dev/null || { echo "mount fail $name"; continue; }
+            find mnt -maxdepth 3 | head -n 100 > "../out/mount-$name.txt"
+            mkdir -p "../out/vendor/$name"
+            cp -r mnt/lib64/camera "../out/vendor/$name/" 2>/dev/null || true
+            cp -r mnt/etc/fstab* mnt/build.prop "../out/vendor/$name/" 2>/dev/null || true
+            ls mnt/bin/hw/ > "../out/vendor/$name-bin-hw.txt" 2>/dev/null || true
+            ls mnt/etc/init/ > "../out/vendor/$name-init.txt" 2>/dev/null || true
+            grep -R -i -l 'vibrator-bridge\|ir-bridge' mnt/etc/init mnt/etc/vintf 2>/dev/null | tee "../out/vendor/$name-bridge.txt" || true
+            find mnt -iname '*sensormodule*' -o -iname '*bridge*' | tee -a "../out/vendor/$name-bridge.txt" || true
+            sudo umount mnt
+          done
+          ls -R ../out/vendor | head -n 100
       - uses: actions/upload-artifact@v4
         with:
           name: inspect-${{ inputs.rom_name }}
