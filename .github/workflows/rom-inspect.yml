@@ -1,0 +1,103 @@
+name: ROM inspect (overlay/camera/props)
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        required: true
+      rom_name:
+        required: true
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 1}
+      - name: deps
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 zstd lz4 erofs-utils android-sdk-libsparse-utils p7zip-full aapt xmlstarlet
+          pip3 install --quiet --break-system-packages androguard || pip3 install --quiet androguard
+      - name: download
+        env: {URL: "${{ inputs.rom_url }}"}
+        run: |
+          mkdir -p out work && cd work
+          aria2c -x16 -s16 -j16 --file-allocation=none -o rom.zip "$URL"
+          ls -lh rom.zip; sha256sum rom.zip | tee ../out/rom.sha256
+          python3 - <<'PY' | tee ../out/zip-list.txt
+          import zipfile
+          z=zipfile.ZipFile('rom.zip')
+          for i in z.infolist(): print(i.file_size, i.filename)
+          PY
+      - name: unpack super
+        run: |
+          cd work
+          python3 - <<'PY'
+          import zipfile,os
+          z=zipfile.ZipFile('rom.zip')
+          for n in z.namelist():
+            base=os.path.basename(n)
+            if base.startswith(('super.img','boot.img','vendor_boot','dtbo','vbmeta','init_boot')) or 'updater-script' in n or base in ('update-binary','flash.sh','install.sh'):
+              print('extract',n); z.extract(n,'zipx')
+          PY
+          find zipx -type f -exec ls -lh {} \;
+          SUPER=$(find zipx -name 'super.img*' | head -1); echo "SUPER=$SUPER"
+          case "$SUPER" in *.zst) zstd -d -f "$SUPER" -o super.img;; *.lz4) lz4 -d -f "$SUPER" super.img;; *) cp "$SUPER" super.img;; esac
+          ls -lh super.img
+          python3 ../bin/fast_lpunpack.py super.img parts || python3 ../bin/lpunpack.py super.img parts || true
+          ls -lh parts/ || true
+      - name: inspect partitions
+        run: |
+          cd work; mkdir -p ../out/files
+          for img in parts/*.img; do
+            name=$(basename "$img" .img); echo "== $name $(stat -c%s "$img") $(file -b "$img")"
+            # list via 7z (ext4/erofs may work) else debugfs
+            7z l "$img" > "../out/list-$name.txt" 2>&1 || true
+            head -5 "../out/list-$name.txt"
+          done
+          # extract selected paths with 7z where possible
+          for img in parts/*.img; do
+            name=$(basename "$img" .img)
+            7z x -y -o"fs/$name" "$img" \
+              '*/build.prop' 'build.prop' 'etc/build.prop' \
+              '*/overlay/*' 'overlay/*' '*/etc/displayconfig/*' 'etc/displayconfig/*' \
+              '*/etc/device_features/*' 'etc/device_features/*' \
+              '*/etc/fstab*' 'etc/fstab*' '*/etc/vintf/*' \
+              '*/lib64/camera/*' 'lib64/camera/*' '*/bin/hw/*bridge*' '*/etc/init/*bridge*' \
+              '*/app/MiuiCamera/*' '*/priv-app/MiuiCamera/*' '*/app/Camera/*' '*/priv-app/Camera/*' \
+              >/dev/null 2>&1 || true
+          done
+          find fs -type f | head -n 200; du -sh fs || true
+          cp -r fs ../out/files/ 2>/dev/null || true
+          # props summary
+          grep -R -h -E 'ro\.(product|build|system\.build|vendor\.build|miui|product\.locale|boot\.|crypto|odm\.build)' fs --include='build.prop' 2>/dev/null | sort -u | tee ../out/props.txt | head -n 120
+          # overlay + camera inventory
+          find fs -iname '*overlay*.apk' -o -iname '*camera*.apk' | tee ../out/apk-inventory.txt
+          for apk in $(find fs -iname '*overlay*.apk' -o -iname '*camera*.apk'); do echo "== $apk $(stat -c%s "$apk") $(sha256sum "$apk" | cut -c1-16)"; aapt dump badging "$apk" 2>/dev/null | head -3; done | tee ../out/apk-badging.txt
+          # sensormodules / bridges
+          find fs -iname '*sensormodule*' -o -iname '*bridge*' | tee ../out/camera-bridge.txt
+          grep -R -i -h 'fileencryption\|metadata_encryption' fs 2>/dev/null | head | tee ../out/fstab-encrypt.txt
+      - name: boot kernel
+        run: |
+          cd work
+          BOOT=$(find zipx -name 'boot.img' | head -1); echo "BOOT=$BOOT"
+          if [ -n "$BOOT" ]; then
+            ls -lh "$BOOT"; sha256sum "$BOOT"
+            strings -a "$BOOT" | grep -a -m5 -E 'Linux version|init\.recovery|twrp|TWRP|magisk|KernelSU|susfs|NoMount' | tee ../out/boot-strings.txt || true
+            python3 - <<'PY' | tee ../out/boot-header.txt
+          import struct,glob
+          p=glob.glob('zipx/**/boot.img',recursive=True)[0]
+          d=open(p,'rb').read(4096)
+          print(d[:8])
+          if d[:8]==b'ANDROID!':
+            print('kernel_size,addr,ramdisk_size,addr,second_size,addr,tags,page,header_version,os_version',struct.unpack('<10I',d[8:48]))
+            print('name',d[48:64]); print('cmdline',d[64:576].split(b'\0')[0])
+          PY
+          fi
+          VB=$(find zipx -name 'vbmeta*.img' | head -1)
+          if [ -n "$VB" ]; then python3 -c "import sys;d=open(sys.argv[1],'rb').read(256);print(d[:4]);import struct;print('flags',struct.unpack('>I',d[120:124])[0])" "$VB" | tee ../out/vbmeta.txt; fi
+          find zipx -name 'updater-script' -exec cp {} ../out/updater-script.txt \; -exec head -n 80 {} \;
+      - uses: actions/upload-artifact@v4
+        with:
+          name: inspect-${{ inputs.rom_name }}
+          path: out
