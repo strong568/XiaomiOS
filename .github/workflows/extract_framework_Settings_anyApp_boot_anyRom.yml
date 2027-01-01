@@ -539,7 +539,7 @@ jobs:
                 if [ -n "$file_id" ] && [ -n "$RCLONE_CONF" ]; then
                   echo "[INFO] Đang thử tải qua Rclone OAuth (ID: $file_id)..."
                   if ! command -v rclone >/dev/null 2>&1; then
-                    curl -fsSL https://rclone.org/install.sh | bash >/dev/null
+                    curl -fsSL https://rclone.org/install.sh | bash >/dev/null || echo "[WARN] Cài rclone thất bại, sẽ chuyển sang dự phòng gdown..."
                   fi
                   mkdir -p /tmp/rclone_cfg
 
@@ -615,6 +615,7 @@ jobs:
               [ -z "$clean_name" ] && clean_name="hf_rom.zip"
 
               aria2c -x 16 -s 16 -k 1M --file-allocation=none \
+                --continue=true --max-tries=5 --retry-wait=10 \
                 -U "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36" \
                 "$hf_url" -d "$work_dir" -o "$clean_name"
 
